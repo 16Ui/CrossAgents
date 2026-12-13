@@ -25,7 +25,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, Watcher as _
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
 
 /// The protocol on the wire. A new incompatible version gets a new ALPN.
@@ -34,6 +34,8 @@ pub const ALPN: &[u8] = b"crossagents/link/1";
 const MAX_LINE: usize = 8 * 1024;
 /// How long a dial may take before the client gives up on it.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Give a configured UDP address a head start without hanging a client behind blocked UDP.
+const PUBLIC_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How long the hub waits for the first line of a stream.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -53,6 +55,9 @@ pub struct Invite {
     /// The hub uses its own relay (`relay`) instead of n0's: the client must use it too.
     #[serde(rename = "c", default, skip_serializing_if = "std::ops::Not::not")]
     pub custom_relay: bool,
+    /// Explicit public UDP socket. Also carried in `a` for older clients.
+    #[serde(rename = "p", default, skip_serializing_if = "Option::is_none")]
+    pub public_addr: Option<SocketAddr>,
     /// The hub's direct addresses when the code was made (its LAN addresses among them): on
     /// the same network these connect without any relay.
     #[serde(rename = "a", default, skip_serializing_if = "Vec::is_empty")]
@@ -96,6 +101,7 @@ impl Invite {
     pub fn target(&self) -> Result<Target> {
         let mut target = Target::new(&self.endpoint, self.relay.as_deref())?;
         target.custom_relay = self.custom_relay && target.relay.is_some();
+        target.public_addr = self.public_addr;
         target.addrs = self.addrs.iter().filter_map(|a| a.parse().ok()).collect();
         Ok(target)
     }
@@ -108,6 +114,7 @@ pub struct Target {
     pub relay: Option<RelayUrl>,
     /// `relay` is the hub's own relay: dial with it as this side's relay too.
     pub custom_relay: bool,
+    pub public_addr: Option<SocketAddr>,
     /// Direct addresses to try besides the relay.
     pub addrs: Vec<SocketAddr>,
 }
@@ -129,6 +136,7 @@ impl Target {
             id,
             relay,
             custom_relay: false,
+            public_addr: None,
             addrs: Vec::new(),
         })
     }
@@ -222,7 +230,28 @@ pub struct Network {
 
 /// An endpoint with n0's relays (or `network.relay`) and address lookup, through the proxy.
 pub async fn bind(secret: Option<SecretKey>, accept: bool, network: &Network) -> Result<Endpoint> {
+    bind_with_public_addr(secret, accept, network, None).await
+}
+
+/// Bind the Hub's UDP transport to a fixed port, advertising the external socket even
+/// when the public IP is mapped to a different address on the machine.
+pub async fn bind_with_public_addr(
+    secret: Option<SecretKey>,
+    accept: bool,
+    network: &Network,
+    public: Option<(SocketAddr, u16)>,
+) -> Result<Endpoint> {
     let mut builder = Endpoint::builder(presets::N0);
+    if let Some((addr, port)) = public {
+        let ip = if addr.is_ipv4() {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        } else {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+        };
+        builder = builder
+            .bind_addr(SocketAddr::new(ip, port))?
+            .external_addr(addr);
+    }
     builder = match network
         .proxy
         .as_deref()
@@ -443,6 +472,14 @@ pub enum Event {
     Connected { direct: bool },
     /// The path changed (a relayed connection went direct, or back).
     Path { direct: bool },
+    /// Estimated round-trip time of the currently selected QUIC path.
+    Metrics {
+        direct: bool,
+        public: bool,
+        rtt_ms: u64,
+    },
+    /// The previously selected path is gone. A later stream will dial again.
+    Disconnected,
     /// Dialling the hub failed; the next local connection tries again.
     Unreachable { error: String },
     /// The hub refused the token: the device was revoked. The client exits after this.
@@ -457,9 +494,9 @@ pub async fn redeem(
     proxy: Option<String>,
 ) -> Result<serde_json::Value> {
     let target = invite.target()?;
-    let endpoint = bind(None, false, &target.network(proxy)).await?;
+    let dialer = Dialer::new(target, proxy);
     let result = async {
-        let connection = dial(&endpoint, &target).await?;
+        let connection = dialer.dial().await?;
         let (mut send, recv) = connection.open_bi().await.context("cannot open a stream")?;
         write_line(
             &mut send,
@@ -485,15 +522,67 @@ pub async fn redeem(
         reply.paired.context("the hub's reply has no token")
     }
     .await;
-    endpoint.close().await;
+    dialer.close().await;
     result
 }
 
-async fn dial(endpoint: &Endpoint, target: &Target) -> Result<Connection> {
-    tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(target.addr(), ALPN))
-        .await
-        .map_err(|_| anyhow!("timed out reaching the hub ({}s)", DIAL_TIMEOUT.as_secs()))?
-        .map_err(|e| anyhow!("cannot reach the hub: {e}"))
+/// The first attempt uses only the pinned endpoint key and the configured UDP socket.
+/// Automatic discovery (including the optional custom relay) starts only on fallback.
+struct Dialer {
+    target: Target,
+    proxy: Option<String>,
+    direct: Mutex<Option<Endpoint>>,
+    automatic: OnceCell<Endpoint>,
+}
+
+impl Dialer {
+    fn new(target: Target, proxy: Option<String>) -> Self {
+        Self {
+            target,
+            proxy,
+            direct: Mutex::new(None),
+            automatic: OnceCell::new(),
+        }
+    }
+
+    async fn dial(&self) -> Result<Connection> {
+        if let Some(addr) = self.target.public_addr {
+            // iroh retains peer-advertised paths across connections, even in Minimal.
+            // Use a fresh client endpoint on redial so only the preferred socket races first.
+            if let Some(old) = self.direct.lock().await.take() {
+                tokio::spawn(async move { old.close().await });
+            }
+            let attempt = async {
+                let ep = Endpoint::builder(presets::Minimal).bind().await?;
+                let peer = EndpointAddr::new(self.target.id).with_ip_addr(addr);
+                let connection = ep.connect(peer, ALPN).await?;
+                Ok::<_, anyhow::Error>((ep, connection))
+            };
+            if let Ok(Ok((ep, connection))) = tokio::time::timeout(PUBLIC_TIMEOUT, attempt).await {
+                *self.direct.lock().await = Some(ep);
+                return Ok(connection);
+            }
+            tracing::debug!("public UDP attempt failed, trying automatic routing");
+        }
+        let network = self.target.network(self.proxy.clone());
+        let endpoint = self
+            .automatic
+            .get_or_try_init(|| bind(None, false, &network))
+            .await?;
+        tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(self.target.addr(), ALPN))
+            .await
+            .map_err(|_| anyhow!("timed out reaching the hub ({}s)", DIAL_TIMEOUT.as_secs()))?
+            .map_err(|e| anyhow!("cannot reach the hub: {e}"))
+    }
+
+    async fn close(&self) {
+        if let Some(endpoint) = self.direct.lock().await.take() {
+            endpoint.close().await;
+        }
+        if let Some(endpoint) = self.automatic.get() {
+            endpoint.close().await;
+        }
+    }
 }
 
 fn direct(connection: &Connection) -> bool {
@@ -513,7 +602,15 @@ pub async fn forward(
     proxy: Option<String>,
     events: impl Fn(Event) + Send + Sync + 'static,
 ) -> Result<()> {
-    forward_until(target, token, listen, proxy, CancellationToken::new(), events).await
+    forward_until(
+        target,
+        token,
+        listen,
+        proxy,
+        CancellationToken::new(),
+        events,
+    )
+    .await
 }
 
 /// Like [`forward`], but also stops cleanly and closes the iroh endpoint when `cancel` fires
@@ -532,14 +629,12 @@ pub async fn forward_until(
     let port = listener.local_addr()?.port();
     let events: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(events);
     events(Event::Listening { port });
-    let endpoint = bind(None, false, &target.network(proxy)).await?;
     let link = Arc::new(Link {
-        endpoint,
-        target,
+        dialer: Dialer::new(target, proxy),
         token,
         connection: Mutex::new(None),
         events: events.clone(),
-        revoked: CancellationToken::new(),
+        stopped: cancel.child_token(),
     });
     // Dial once now, so a hub that cannot be reached shows before the first request.
     let initial = link.clone();
@@ -548,37 +643,46 @@ pub async fn forward_until(
     });
     loop {
         let accepted = tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = link.revoked.cancelled() => break,
+            _ = link.stopped.cancelled() => break,
             accepted = listener.accept() => accepted,
         };
         let Ok((tcp, _)) = accepted else { continue };
         let link = link.clone();
         tokio::spawn(async move { link.carry(tcp).await });
     }
-    link.endpoint.close().await;
+    link.dialer.close().await;
     Ok(())
 }
 
 struct Link {
-    endpoint: Endpoint,
-    target: Target,
+    dialer: Dialer,
     token: String,
     connection: Mutex<Option<Connection>>,
     events: Arc<dyn Fn(Event) + Send + Sync>,
-    revoked: CancellationToken,
+    stopped: CancellationToken,
 }
 
 impl Link {
     /// The open connection, or a new one.
-    async fn connection(&self) -> Option<Connection> {
+    async fn connection(self: &Arc<Self>) -> Option<Connection> {
         let mut slot = self.connection.lock().await;
+        if self.stopped.is_cancelled() {
+            return None;
+        }
         if let Some(connection) = slot.as_ref()
             && connection.close_reason().is_none()
         {
             return Some(connection.clone());
         }
-        match dial(&self.endpoint, &self.target).await {
+        if slot.take().is_some() {
+            (self.events)(Event::Disconnected);
+        }
+        // Do not start the fallback endpoint after a mobile client closed the forward.
+        let result = tokio::select! {
+            _ = self.stopped.cancelled() => return None,
+            result = self.dialer.dial() => result,
+        };
+        match result {
             Ok(connection) => {
                 (self.events)(Event::Connected {
                     direct: direct(&connection),
@@ -597,25 +701,48 @@ impl Link {
         }
     }
 
-    fn watch_path(&self, connection: Connection) {
+    fn watch_path(self: &Arc<Self>, connection: Connection) {
+        let owner = Arc::downgrade(self);
         let events = self.events.clone();
+        let public_addr = self.dialer.target.public_addr;
         tokio::spawn(async move {
             let mut last = direct(&connection);
             loop {
-                tokio::select! {
-                    _ = connection.closed() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                let Some(link) = owner.upgrade() else { break };
+                let mut slot = link.connection.lock().await;
+                if link.stopped.is_cancelled()
+                    || slot.as_ref().map(Connection::stable_id) != Some(connection.stable_id())
+                {
+                    break;
                 }
-                let now = direct(&connection);
-                if now != last {
-                    last = now;
-                    events(Event::Path { direct: now });
+                if connection.close_reason().is_some() {
+                    *slot = None;
+                    events(Event::Disconnected);
+                    break;
+                }
+                if let Some(path) = connection.paths().iter().find(|p| p.is_selected()) {
+                    let now = path.is_ip();
+                    if now != last {
+                        last = now;
+                        events(Event::Path { direct: now });
+                    }
+                    events(Event::Metrics {
+                        direct: now,
+                        public: matches!(path.remote_addr(), iroh::TransportAddr::Ip(addr) if Some(*addr) == public_addr),
+                        rtt_ms: path.rtt().as_millis() as u64,
+                    });
+                }
+                drop(slot);
+                drop(link);
+                tokio::select! {
+                    _ = connection.closed() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
             }
         });
     }
 
-    async fn carry(&self, mut tcp: TcpStream) {
+    async fn carry(self: Arc<Self>, mut tcp: TcpStream) {
         let Some(connection) = self.connection().await else {
             return;
         };
@@ -627,6 +754,7 @@ impl Link {
                 .is_some_and(|c| c.stable_id() == connection.stable_id())
             {
                 *slot = None;
+                (self.events)(Event::Disconnected);
             }
             return;
         };
@@ -646,7 +774,7 @@ impl Link {
                 (self.events)(Event::Unauthorized {
                     error: reply.error.unwrap_or_default(),
                 });
-                self.revoked.cancel();
+                self.stopped.cancel();
             }
             return;
         }
@@ -684,6 +812,7 @@ mod tests {
             endpoint: SecretKey::generate().public().to_string(),
             relay: Some("https://relay.example./".into()),
             custom_relay: false,
+            public_addr: None,
             addrs: vec!["192.0.2.1:4433".into()],
             secret: "s3cret".into(),
             host: "CENTRE".into(),
@@ -711,6 +840,67 @@ mod tests {
         let mut bad = invite();
         bad.endpoint = "not-a-key".into();
         assert!(Invite::decode(&bad.encode()).is_err());
+    }
+
+    #[tokio::test]
+    async fn public_dial_uses_only_the_pinned_peer_then_can_fall_back() {
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let port = server
+            .bound_sockets()
+            .iter()
+            .find(|a| a.is_ipv4())
+            .unwrap()
+            .port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut invite = invite();
+        invite.endpoint = server.id().to_string();
+        invite.public_addr = Some(addr);
+        invite.addrs = vec![addr.to_string()];
+        invite.relay = None;
+        let mut target = Invite::decode(&invite.encode()).unwrap().target().unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(serve(server, addr, Arc::new(Accepting), cancel.clone()));
+        let first = Dialer::new(target.clone(), None);
+        let connection = first.dial().await.unwrap();
+        assert!(direct(&connection));
+        assert!(first.automatic.get().is_none());
+        let initial_id = first.direct.lock().await.as_ref().unwrap().id();
+        connection.close(0u32.into(), b"redial");
+        let reopened = first.dial().await.unwrap();
+        assert_eq!(reopened.remote_id(), first.target.id);
+        assert_ne!(first.direct.lock().await.as_ref().unwrap().id(), initial_id);
+        assert!(
+            reopened
+                .paths()
+                .iter()
+                .any(|path| path.is_selected()
+                    && path.remote_addr() == &iroh::TransportAddr::Ip(addr))
+        );
+        assert!(first.automatic.get().is_none());
+        first.close().await;
+
+        // A blocked primary address still reaches the same key over the automatic path.
+        let blocked = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        target.public_addr = Some(blocked.local_addr().unwrap());
+        let second = Dialer::new(target, None);
+        second
+            .automatic
+            .set(Endpoint::builder(presets::Minimal).bind().await.unwrap())
+            .unwrap();
+        let connection = second.dial().await.unwrap();
+        assert_eq!(connection.remote_id(), second.target.id);
+        assert!(
+            connection
+                .paths()
+                .iter()
+                .any(|p| p.is_selected() && p.remote_addr() == &iroh::TransportAddr::Ip(addr))
+        );
+        second.close().await;
+        cancel.cancel();
     }
 
     #[test]

@@ -1,4 +1,11 @@
-use std::{fs, io::Write, path::PathBuf, process::Stdio, sync::Mutex, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use regex::Regex;
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
@@ -36,6 +43,8 @@ struct Link {
     custom_relay: bool,
     #[serde(default)]
     addrs: Vec<std::net::SocketAddr>,
+    #[serde(default, alias = "publicAddr")]
+    public_addr: Option<std::net::SocketAddr>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -44,6 +53,9 @@ struct Pairing {
     target: Target,
     #[serde(flatten)]
     route: Route,
+    /// Only an original SSH pairing has a trusted SSH target to return to.
+    #[serde(default)]
+    ssh_origin: bool,
     device_name: String,
     device_id: String,
     paired_at: String,
@@ -71,6 +83,45 @@ impl Default for Saved {
     }
 }
 
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RouteStats {
+    path: Option<&'static str>,
+    rtt_ms: Option<u64>,
+    #[serde(skip)]
+    disconnected: bool,
+}
+
+fn link_stats(line: &str) -> Option<RouteStats> {
+    let event: serde_json::Value = serde_json::from_str(line).ok()?;
+    match event["event"].as_str()? {
+        "connected" | "path" | "metrics" => Some(RouteStats {
+            path: Some(match event["direct"].as_bool()? {
+                false => "relay",
+                true if event["public"] == true => "public",
+                true => "direct",
+            }),
+            rtt_ms: event["rtt_ms"].as_u64(),
+            disconnected: false,
+        }),
+        "disconnected" | "unreachable" | "unauthorized" => Some(RouteStats {
+            disconnected: true,
+            ..Default::default()
+        }),
+        _ => None,
+    }
+}
+
+// Each child owns its metrics. Late output from a previous tunnel cannot update a new one.
+#[derive(Clone, Default)]
+struct LiveStats(Arc<Mutex<RouteStats>>);
+
+impl Serialize for LiveStats {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.lock().expect("route stats").serialize(serializer)
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Tunnel {
@@ -79,9 +130,19 @@ struct Tunnel {
     remote_port: Option<u16>,
     reason: Option<String>,
     stopped: bool,
+    #[serde(flatten)]
+    stats: LiveStats,
 }
 
 impl Tunnel {
+    // The local listener stays alive while the QUIC transport redials on the next request.
+    fn snapshot(&self) -> Self {
+        if self.status == "connected" && self.stats.0.lock().expect("route stats").disconnected {
+            return Self::offline("与中心的连接已断开，下一次请求会自动重连".into(), false);
+        }
+        self.clone()
+    }
+
     fn connecting() -> Self {
         Self {
             status: "connecting",
@@ -89,6 +150,7 @@ impl Tunnel {
             remote_port: None,
             reason: None,
             stopped: false,
+            stats: LiveStats::default(),
         }
     }
 
@@ -148,6 +210,10 @@ impl Remote {
     }
 
     pub fn start(app: &AppHandle) {
+        Self::start_with(app, None);
+    }
+
+    fn start_with(app: &AppHandle, ready: Option<(String, VerifiedRoute)>) {
         let remote = app.state::<Self>();
         let mut state = remote.state.lock().expect("remote state");
         state.generation += 1;
@@ -165,14 +231,19 @@ impl Remote {
             .cloned()
         {
             let share_node = state.saved.share_node;
-            state.tunnel = Some(Tunnel::connecting());
+            if let Some((token, route)) = &ready {
+                state.tunnel = Some(route.tunnel());
+                state.token = Some(token.clone());
+            } else {
+                state.tunnel = Some(Tunnel::connecting());
+            }
             if !share_node {
                 state.node_status = Some("disabled".into());
             }
             let generation = state.generation;
             let app = app.clone();
             state.worker = Some(tauri::async_runtime::spawn(async move {
-                supervise(app, pairing, share_node, generation).await;
+                supervise(app, pairing, share_node, generation, ready).await;
             }));
         }
     }
@@ -207,7 +278,7 @@ impl Remote {
         let connected = state
             .tunnel
             .as_ref()
-            .is_some_and(|tunnel| tunnel.status == "connected");
+            .is_some_and(|tunnel| tunnel.snapshot().status == "connected");
         Some((target, connected))
     }
 
@@ -236,7 +307,7 @@ impl Remote {
             bundled_hub: true,
             default_device_name: default_device_name(),
             remote: state.saved.pairing.clone(),
-            tunnel: state.tunnel.clone(),
+            tunnel: state.tunnel.as_ref().map(Tunnel::snapshot),
             share_node: state.saved.share_node,
             node_status: state.node_status.clone(),
         }
@@ -431,7 +502,8 @@ pub(crate) fn client_headers(request: RequestBuilder, hub: &Hub) -> RequestBuild
     if hub.remote_generation.is_some() {
         request.header("x-crossagents-client-os", client_os())
     } else {
-        request
+        // reqwest negotiates gzip through the remote tunnel. Skip the CPU cost on loopback.
+        request.header("accept-encoding", "identity")
     }
 }
 
@@ -754,7 +826,11 @@ impl From<String> for Failure {
     }
 }
 
-async fn connect(pairing: &Pairing, token: &str) -> Result<(Child, u16, Option<u16>), Failure> {
+async fn connect(
+    pairing: &Pairing,
+    token: &str,
+    stats: LiveStats,
+) -> Result<(Child, u16, Option<u16>), Failure> {
     match &pairing.route {
         Route::Ssh => {
             validate_target(&pairing.target)?;
@@ -788,6 +864,7 @@ async fn connect(pairing: &Pairing, token: &str) -> Result<(Child, u16, Option<u
                 .spawn()
                 .map_err(|err| err.to_string())?;
             tokio::time::sleep(Duration::from_millis(300)).await;
+            stats.0.lock().expect("route stats").path = Some("ssh");
             Ok((child, local, Some(hub.port)))
         }
         Route::Link { link } => {
@@ -804,6 +881,9 @@ async fn connect(pairing: &Pairing, token: &str) -> Result<(Child, u16, Option<u
                 if link.custom_relay {
                     command.arg("--custom-relay");
                 }
+            }
+            if let Some(address) = link.public_addr {
+                command.args(["--public-addr", &address.to_string()]);
             }
             for address in link.addrs.iter().take(16) {
                 command.args(["--addr", &address.to_string()]);
@@ -837,7 +917,11 @@ async fn connect(pairing: &Pairing, token: &str) -> Result<(Child, u16, Option<u
             .await
             .map_err(|_| "等待配对隧道超时".to_owned())??;
             tauri::async_runtime::spawn(async move {
-                while let Ok(Some(_)) = lines.next_line().await {}
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(sample) = link_stats(&line) {
+                        *stats.0.lock().expect("route stats") = sample;
+                    }
+                }
             });
             Ok((child, port, None))
         }
@@ -979,31 +1063,95 @@ async fn supervise_local_node(app: AppHandle, generation: u64, port: u16, token:
     }
 }
 
-async fn supervise(app: AppHandle, pairing: Pairing, share_node: bool, generation: u64) {
-    let token = tauri::async_runtime::spawn_blocking({
-        let id = pairing.device_id.clone();
-        move || {
-            credential(&id)?
-                .get_password()
-                .map_err(|err| err.to_string())
-        }
+async fn paired_token(id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        credential(&id)?
+            .get_password()
+            .map_err(|err| err.to_string())
     })
     .await
-    .ok()
-    .and_then(Result::ok);
-    let Some(token) = token else {
-        update(
-            &app,
-            generation,
-            Tunnel::offline("无法读取系统凭据，请重新配对".into(), true),
-            None,
-        );
-        return;
+    .map_err(|err| err.to_string())?
+}
+
+async fn sample_ssh(client: Client, port: u16, stats: LiveStats) {
+    let url = loopback(port).join("/v1/health").expect("valid endpoint");
+    loop {
+        let start = Instant::now();
+        let sample = client
+            .get(url.clone())
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .ok()
+            .map(|_| start.elapsed().as_millis() as u64);
+        stats.0.lock().expect("route stats").rtt_ms = sample;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+struct VerifiedRoute {
+    child: Child,
+    port: u16,
+    upstream: Option<u16>,
+    stats: LiveStats,
+}
+
+impl VerifiedRoute {
+    fn tunnel(&self) -> Tunnel {
+        Tunnel {
+            status: "connected",
+            local_port: Some(self.port),
+            remote_port: self.upstream,
+            stats: self.stats.clone(),
+            reason: None,
+            stopped: false,
+        }
+    }
+}
+
+async fn verify_route(
+    client: &Client,
+    pairing: &Pairing,
+    token: &str,
+) -> Result<VerifiedRoute, Failure> {
+    let stats = LiveStats::default();
+    let (mut child, port, upstream) = connect(pairing, token, stats.clone()).await?;
+    probe(client, &mut child, port, token).await?;
+    Ok(VerifiedRoute {
+        child,
+        port,
+        upstream,
+        stats,
+    })
+}
+
+async fn supervise(
+    app: AppHandle,
+    pairing: Pairing,
+    share_node: bool,
+    generation: u64,
+    ready: Option<(String, VerifiedRoute)>,
+) {
+    let (token, mut first) = match ready {
+        Some((token, route)) => (token, Some(route)),
+        None => match paired_token(pairing.device_id.clone()).await {
+            Ok(token) => (token, None),
+            Err(_) => {
+                update(
+                    &app,
+                    generation,
+                    Tunnel::offline("无法读取系统凭据，请重新配对".into(), true),
+                    None,
+                );
+                return;
+            }
+        },
     };
     let client = app.state::<Client>().inner().clone();
     let mut delay = 1;
     loop {
-        if !update(&app, generation, Tunnel::connecting(), None) {
+        if first.is_none() && !update(&app, generation, Tunnel::connecting(), None) {
             return;
         }
         update_node_status(
@@ -1016,23 +1164,18 @@ async fn supervise(app: AppHandle, pairing: Pairing, share_node: bool, generatio
             },
         );
         let result = async {
-            let (mut child, port, upstream) = connect(&pairing, &token).await?;
-            probe(&client, &mut child, port, &token).await?;
+            let mut route = match first.take() {
+                Some(route) => route,
+                None => verify_route(&client, &pairing, &token).await?,
+            };
             delay = 1;
-            if !update(
-                &app,
-                generation,
-                Tunnel {
-                    status: "connected",
-                    local_port: Some(port),
-                    remote_port: upstream,
-                    reason: None,
-                    stopped: false,
-                },
-                Some(token.clone()),
-            ) {
+            if !update(&app, generation, route.tunnel(), Some(token.clone())) {
                 return Ok(());
             }
+            let port = route.port;
+            let _ssh_probe = AbortOnDrop(route.upstream.map(|_| {
+                tauri::async_runtime::spawn(sample_ssh(client.clone(), port, route.stats.clone()))
+            }));
             let _node_guard = AbortOnDrop(share_node.then(|| {
                 tauri::async_runtime::spawn(supervise_local_node(
                     app.clone(),
@@ -1041,7 +1184,7 @@ async fn supervise(app: AppHandle, pairing: Pairing, share_node: bool, generatio
                     token.clone(),
                 ))
             }));
-            let exit = child.wait().await.map_err(|err| err.to_string())?;
+            let exit = route.child.wait().await.map_err(|err| err.to_string())?;
             if matches!(pairing.route, Route::Link { .. }) && exit.code() == Some(3) {
                 Err(Failure::Revoked)
             } else {
@@ -1096,6 +1239,7 @@ async fn commit_pair(
     }
     let pairing = Pairing {
         target,
+        ssh_origin: matches!(route, Route::Ssh),
         route,
         device_name: issued.device.name,
         device_id: issued.device.id,
@@ -1114,11 +1258,9 @@ async fn store_pairing(
     token: String,
     active: bool,
 ) -> Result<Connection, String> {
-    let (mut child, port, _) = connect(&pairing, &token).await.map_err(describe_failure)?;
-    probe(&app.state::<Client>(), &mut child, port, &token)
+    let ready = verify_route(&app.state::<Client>(), &pairing, &token)
         .await
         .map_err(describe_failure)?;
-    drop(child);
     let share_node = remote.state.lock().expect("remote state").saved.share_node;
     let saved = Saved {
         remote: active,
@@ -1132,9 +1274,10 @@ async fn store_pairing(
         .saved
         .pairing
         .clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let token = tauri::async_runtime::spawn_blocking(move || {
         credential(&pairing.device_id)?
             .set_password(&token)
+            .map(|_| token)
             .map_err(|err| format!("无法安全保存设备凭据：{err}"))
     })
     .await
@@ -1152,7 +1295,143 @@ async fn store_pairing(
         })
         .await;
     }
-    Remote::start(app);
+    Remote::start_with(app, Some((token, ready)));
+    Ok(remote.status())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum RouteSettings {
+    Ssh,
+    Link {
+        #[serde(rename = "publicAddr")]
+        public_addr: Option<String>,
+        relay: Option<String>,
+    },
+}
+
+impl Link {
+    fn configure(
+        &mut self,
+        public_addr: Option<String>,
+        relay: Option<String>,
+    ) -> Result<(), String> {
+        let address = public_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::parse::<std::net::SocketAddr>)
+            .transpose()
+            .map_err(|_| "公网地址应为 IP:端口 或 [IPv6]:端口")?;
+        if address.is_some_and(|a| {
+            a.port() == 0
+                || a.ip().is_unspecified()
+                || a.ip().is_multicast()
+                || a.ip() == std::net::Ipv4Addr::BROADCAST
+        }) {
+            return Err("请填写有效的公网地址和 UDP 端口".into());
+        }
+        let relay = relay.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(url) = relay {
+            if !Url::parse(url).is_ok_and(|u| {
+                matches!(u.scheme(), "https" | "http")
+                    && u.has_host()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && u.fragment().is_none()
+            }) {
+                return Err("自建中继应为不含账号密码的 HTTP 或 HTTPS 地址".into());
+            }
+            self.relay = Some(url.to_owned());
+        } else if self.custom_relay {
+            self.relay = None;
+        }
+        self.custom_relay = relay.is_some();
+        // A code also contains its public address among the legacy fallback hints.
+        self.addrs
+            .retain(|ip| Some(*ip) != self.public_addr && Some(*ip) != address);
+        self.public_addr = address;
+        if let Some(ip) = address {
+            self.addrs.insert(0, ip);
+        }
+        Ok(())
+    }
+}
+
+// Bootstrap the public key over the already trusted SSH tunnel. Never accept a replacement
+// endpoint or SSH host from the webview when reusing an existing device credential.
+async fn link_over_ssh(client: &Client, hub: Hub) -> Result<Link, String> {
+    #[derive(Deserialize)]
+    struct Entrance {
+        endpoint: Option<String>,
+        relay: Option<String>,
+        custom_relay: Option<String>,
+    }
+    let entrance: Entrance = client
+        .get(hub.base.join("/v1/link").expect("valid endpoint"))
+        .bearer_auth(hub.token)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|err| format!("无法读取中心入口：{err}"))?
+        .json()
+        .await
+        .map_err(|_| "中心返回的入口信息无效")?;
+    Ok(Link {
+        endpoint: entrance
+            .endpoint
+            .ok_or("请先在中心运行 crossagents link on，开启连接入口")?,
+        custom_relay: entrance.custom_relay.is_some(),
+        relay: entrance.custom_relay.or(entrance.relay),
+        addrs: Vec::new(),
+        public_addr: None,
+    })
+}
+
+#[tauri::command]
+pub async fn connection_set_route(
+    app: AppHandle,
+    remote: State<'_, Remote>,
+    device_id: String,
+    settings: RouteSettings,
+) -> Result<Connection, String> {
+    let _lock = remote.actions.lock().await;
+    let mut saved = remote.state.lock().expect("remote state").saved.clone();
+    let pairing = saved
+        .pairing
+        .as_mut()
+        .filter(|p| p.device_id == device_id)
+        .ok_or("配对已改变，请重新打开连接设置")?;
+    let client = app.state::<Client>();
+    match settings {
+        RouteSettings::Ssh => {
+            if !pairing.ssh_origin && !matches!(pairing.route, Route::Ssh) {
+                return Err("这台设备没有已验证的 SSH 地址".into());
+            }
+            pairing.route = Route::Ssh;
+        }
+        RouteSettings::Link { public_addr, relay } => {
+            if matches!(pairing.route, Route::Ssh) {
+                if !saved.remote {
+                    return Err("请先用原来的 SSH 隧道连到中心".into());
+                }
+                let link = link_over_ssh(&client, remote.hub().await?).await?;
+                pairing.ssh_origin = true;
+                pairing.route = Route::Link { link };
+            }
+            if let Route::Link { link } = &mut pairing.route {
+                link.configure(public_addr, relay)?;
+            }
+        }
+    }
+    // Probe separately while the original tunnel stays live. No device creation or keychain write.
+    let token = paired_token(device_id).await?;
+    let ready = verify_route(&client, pairing, &token)
+        .await
+        .map_err(describe_failure)?;
+    remote.replace(saved)?;
+    Remote::start_with(&app, Some((token, ready)));
     Ok(remote.status())
 }
 
@@ -1194,6 +1473,7 @@ pub async fn connection_import_pairing(
     };
     let pairing = Pairing {
         target: old.target,
+        ssh_origin: matches!(route, Route::Ssh),
         route,
         device_name: old.device_name,
         device_id: old.device_id,
@@ -1355,4 +1635,135 @@ pub async fn connection_forget(
         .await;
     }
     Ok(remote.status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, http::HeaderMap, response::IntoResponse, routing::get};
+
+    #[test]
+    fn old_pairings_keep_their_key_and_identity_when_routes_change() {
+        let mut pairing: Pairing = serde_json::from_value(serde_json::json!({
+            "target":{"host":"old"}, "via":"link", "deviceName":"pc", "deviceId":"win-1",
+            "pairedAt":"2026-01-01", "link":{"endpoint":"pinned","addrs":["10.0.0.1:42"]}
+        }))
+        .unwrap();
+        assert!(!pairing.ssh_origin);
+        let Route::Link { link } = &mut pairing.route else {
+            panic!()
+        };
+        assert!(link.configure(Some("0.0.0.0:0".into()), None).is_err());
+        assert!(link.configure(None, Some("invalid".into())).is_err());
+        link.configure(
+            Some("203.0.113.8:4433".into()),
+            Some("https://relay.example.com".into()),
+        )
+        .unwrap();
+        assert!(link.custom_relay);
+        assert_eq!(link.addrs.first().copied(), link.public_addr);
+        link.configure(None, None).unwrap();
+        assert_eq!(link.addrs.len(), 1);
+        assert_eq!(link.public_addr, None);
+        assert_eq!(link.relay, None);
+        assert_eq!(link.endpoint, "pinned");
+        assert_eq!(pairing.device_id, "win-1");
+    }
+
+    #[test]
+    fn tunnel_serializes_live_selected_path_and_clears_stale_latency() {
+        let tunnel = Tunnel {
+            status: "connected",
+            ..Tunnel::connecting()
+        };
+        let stats = tunnel.stats.clone();
+        for (line, path) in [
+            (r#"{"event":"connected","direct":false}"#, "relay"),
+            (r#"{"event":"path","direct":true}"#, "direct"),
+            (
+                r#"{"event":"metrics","direct":true,"public":true,"rtt_ms":27}"#,
+                "public",
+            ),
+        ] {
+            *stats.0.lock().unwrap() = link_stats(line).unwrap();
+            assert_eq!(serde_json::to_value(&tunnel).unwrap()["path"], path);
+        }
+        assert_eq!(serde_json::to_value(&tunnel).unwrap()["rttMs"], 27);
+        *stats.0.lock().unwrap() = link_stats(r#"{"event":"disconnected"}"#).unwrap();
+        let status = serde_json::to_value(tunnel.snapshot()).unwrap();
+        assert_eq!(status["status"], "offline");
+        assert!(status["rttMs"].is_null() && status["path"].is_null());
+        *stats.0.lock().unwrap() = link_stats(r#"{"event":"connected","direct":false}"#).unwrap();
+        assert_eq!(tunnel.snapshot().status, "connected");
+    }
+
+    #[tokio::test]
+    async fn switching_from_ssh_bootstraps_the_key_over_the_existing_tunnel() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = Hub {
+            base: loopback(listener.local_addr().unwrap().port()),
+            token: "test-device".into(),
+            remote_generation: Some(1),
+        };
+        let app = Router::new().route("/v1/link", get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer test-device");
+            axum::Json(serde_json::json!({"endpoint":"original-key","relay":"https://relay.example.org"}))
+        }));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut link = link_over_ssh(&client, hub).await.unwrap();
+        let settings: RouteSettings = serde_json::from_value(serde_json::json!({
+            "mode":"link", "endpoint":"different-key", "publicAddr":"[2001:db8::1]:4433"
+        }))
+        .unwrap();
+        let RouteSettings::Link { public_addr, relay } = settings else {
+            panic!()
+        };
+        link.configure(public_addr, relay).unwrap();
+        assert_eq!(link.endpoint, "original-key");
+        assert_eq!(link.public_addr.unwrap().port(), 4433);
+        assert_eq!(link.relay.as_deref(), Some("https://relay.example.org"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn only_remote_hub_requests_negotiate_and_decode_gzip() {
+        // Both a local Hub and a remote tunnel have a loopback URL.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = loopback(listener.local_addr().unwrap().port());
+        let app = Router::new().route(
+            "/",
+            get(|headers: HeaderMap| async move {
+                match headers.get("accept-encoding").map(|h| h.as_bytes()) {
+                    Some(b"gzip") => {
+                        // gzip of {"turns":[]}
+                        let body = vec![
+                            31u8, 139, 8, 0, 0, 0, 0, 0, 0, 10, 171, 86, 42, 41, 45, 202, 43, 86,
+                            178, 138, 142, 173, 5, 0, 169, 35, 254, 104, 12, 0, 0, 0,
+                        ];
+                        ([("content-encoding", "gzip")], body).into_response()
+                    }
+                    Some(b"identity") => "local".into_response(),
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }),
+        );
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (remote_generation, expected) in [(None, "local"), (Some(1), r#"{"turns":[]}"#)] {
+            let hub = Hub {
+                base: base.clone(),
+                token: String::new(),
+                remote_generation,
+            };
+            let reply = client_headers(client.get(base.clone()), &hub)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.text().await.unwrap(), expected);
+        }
+        server.abort();
+    }
 }

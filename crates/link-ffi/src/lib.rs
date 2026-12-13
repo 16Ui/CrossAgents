@@ -146,6 +146,7 @@ pub extern "C" fn ca_link_redeem(
             paired["relay"] = relay.clone().into();
         }
         paired["custom_relay"] = invite.custom_relay.into();
+        paired["public_addr"] = json!(invite.public_addr);
         paired["addrs"] = invite.addrs.clone().into();
         Ok::<_, String>(paired)
     });
@@ -162,6 +163,8 @@ struct TunnelConfig {
     relay: Option<String>,
     #[serde(default)]
     custom_relay: bool,
+    #[serde(default)]
+    public_addr: Option<SocketAddr>,
     #[serde(default)]
     addrs: Vec<String>,
     token: String,
@@ -207,6 +210,7 @@ pub extern "C" fn ca_link_start(
         }
     };
     target.custom_relay = cfg.custom_relay && target.relay.is_some();
+    target.public_addr = cfg.public_addr;
     target.addrs = cfg.addrs.iter().filter_map(|a| a.parse().ok()).collect();
     let proxy = cfg.proxy.filter(|p| !p.trim().is_empty());
 
@@ -308,6 +312,7 @@ mod tests {
             endpoint: endpoint_id.into(),
             relay: Some("https://usw1-1.relay.n0.iroh.link./".into()),
             custom_relay: false,
+            public_addr: None,
             addrs: vec!["192.168.1.10:5555".into()],
             secret: "secret123".into(),
             host: "DESKTOP-TEST".into(),

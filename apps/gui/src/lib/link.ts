@@ -11,7 +11,7 @@ export const CODE_PREFIX = "ca1-";
 
 /** What the page shows under the code box. */
 export type CodePreview =
-  | { ok: true; host: string; expires: Date; relay: boolean; lan: number }
+  | { ok: true; host: string; expires: Date; relay: boolean; lan: number; publicAddr?: string }
   | { ok: false; error: string };
 
 function base64url(body: string): string {
@@ -26,7 +26,7 @@ export function previewCode(code: string, now = new Date()): CodePreview | undef
   const text = code.replace(/\s+/g, "");
   if (!text) return undefined;
   if (!text.startsWith(CODE_PREFIX)) return { ok: false, error: `这不是配对码：配对码以 ${CODE_PREFIX} 开头。` };
-  let value: { e?: unknown; s?: unknown; h?: unknown; x?: unknown; r?: unknown; a?: unknown };
+  let value: { e?: unknown; s?: unknown; h?: unknown; x?: unknown; r?: unknown; a?: unknown; p?: unknown };
   try {
     value = JSON.parse(base64url(text.slice(CODE_PREFIX.length)));
   } catch {
@@ -42,6 +42,7 @@ export function previewCode(code: string, now = new Date()): CodePreview | undef
     host: typeof value.h === "string" && value.h ? value.h : "中心",
     expires,
     relay: typeof value.r === "string" && !!value.r,
+    publicAddr: typeof value.p === "string" ? value.p : undefined,
     lan: Array.isArray(value.a) ? value.a.length : 0,
   };
 }
@@ -55,7 +56,7 @@ export function countdown(until: Date, now = new Date()): string {
 
 /** Pairing by code: its three steps, in order, as the person reads them. */
 export const CODE_STEPS: readonly { key: PairStep; label: string }[] = [
-  { key: "redeem", label: "打洞连到中心，换取设备 token" },
+  { key: "redeem", label: "连接中心，换取设备 token" },
   { key: "forward", label: "在本机起转发" },
   { key: "check", label: "检查设备 token" },
 ];
@@ -71,7 +72,7 @@ export function entranceWords(status: LinkStatus | undefined): EntranceWords {
   if (!status) return { word: "读取中", tone: "muted", detail: "" };
   switch (status.state) {
     case "off":
-      return { word: "未开启", tone: "muted", detail: "开启后，这台电脑可以被别的电脑用配对码连进来；不开端口，也不用 SSH。" };
+      return { word: "未开启", tone: "muted", detail: "默认自动打洞。有公网 IP 时，可在详情中指定 UDP 端口。" };
     case "starting":
       return {
         word: "连接中继中",
@@ -81,6 +82,7 @@ export function entranceWords(status: LinkStatus | undefined): EntranceWords {
           : "国内网络连公共中继常常要代理：一直停在这里，就开系统代理后点「重新开启」，或在「详情」里填自建中继。",
       };
     case "online":
+      if (status.public_addr) return { word: "已监听", tone: "ok", detail: `公网地址 ${status.public_addr}，请在客户端查看实际连接线路。` };
       return { word: "在线", tone: "ok", detail: "别的电脑现在可以用配对码连进来。" };
     case "failed":
       return { word: "没有开起来", tone: "danger", detail: status.error ?? "内置打洞没有开起来。" };
@@ -93,9 +95,11 @@ export type LinkDetail = { label: string; value: string; mono?: boolean; title?:
 export function linkDetails(status: LinkStatus | undefined): LinkDetail[] {
   if (!status) return [];
   const rows: LinkDetail[] = [];
+  if (status.public_addr) rows.push({ label: "公网地址", value: status.public_addr, mono: true });
+  if (status.bind_port) rows.push({ label: "本机监听", value: `UDP ${status.bind_port}`, mono: true });
   const relay = status.relay ? `${status.custom_relay ? "自建 · " : ""}${hostOf(status.relay)}` : status.custom_relay ? `自建 · ${hostOf(status.custom_relay)}` : "";
-  if (relay) rows.push({ label: "中继", value: `${relay}${status.state === "online" || status.relay_connected ? "" : "（未连上）"}`, mono: true });
-  else if (status.state !== "off") rows.push({ label: "中继", value: "n0 的公共中继" });
+  if (relay) rows.push({ label: "中继", value: `${relay}${status.relay_connected ? "" : "（未连上）"}`, mono: true });
+  else if (status.state !== "off") rows.push({ label: "中继", value: `n0 的公共中继${status.relay_connected ? "" : "（未连上）"}` });
   rows.push({ label: "代理", value: status.proxy ?? "没有（直连；hub 用系统代理或 HTTPS_PROXY）", mono: !!status.proxy });
   if (status.endpoint)
     rows.push({ label: "节点 id", value: status.endpoint, mono: true, title: "这台中心的 id（公钥）：配对码里带着它，别的电脑凭它找到这里" });
@@ -111,12 +115,14 @@ function hostOf(url: string | undefined): string {
   }
 }
 
-/** 直连 / 经中继, for a hole-punched tunnel. */
+/** Show measured transport only. A direct preference can still end up on a relay. */
 export function pathWords(tunnel: TunnelState | undefined): { word: string; title: string } | undefined {
   if (tunnel?.status !== "connected" || !tunnel.path) return undefined;
-  return tunnel.path === "direct"
-    ? { word: "直连", title: "打洞成功：数据直接在两台电脑之间走，不经过中继" }
-    : { word: "经中继", title: "还没打通，数据经中继转发：能用，延迟会高一些；打通后会自动换成直连" };
+  const label = { public: "公网直连", direct: "直连", relay: "经中继", ssh: "SSH 隧道" }[tunnel.path];
+  const latency = typeof tunnel.rttMs === "number" ? ` · ${tunnel.rttMs} ms` : "";
+  const title = tunnel.path === "ssh" ? "通过 SSH 隧道请求中心健康检查的响应时间，每 10 秒更新"
+    : `${tunnel.path === "relay" ? "当前由中继转发，打洞成功后会自动直连。" : "数据直接在两台机器间传输。"}显示 QUIC 往返延迟，每 2 秒更新`;
+  return { word: label + latency, title };
 }
 
 /** Why pairing by code failed, as far as the person can act on it. */

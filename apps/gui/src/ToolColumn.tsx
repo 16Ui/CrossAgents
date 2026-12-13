@@ -32,6 +32,7 @@ import { TabRow } from "./tabs";
 import { TerminalBody, useTabShows } from "./terminal";
 import { useWidths } from "./lib/widths";
 import { useSession, type TranscriptTurn } from "./session";
+import { HISTORY_PAGE } from "./lib/sessionCache";
 import { useSidebar } from "./titlebar";
 import { TaskDetail, PlanTasks } from "./views/Run";
 import { onHubEvent, useHubData } from "./hub";
@@ -157,7 +158,10 @@ type Numbered = { turn: TranscriptTurn; n: number };
 
 /** One turn's diff at a time; the picker lists the turns that changed files. */
 function ChangesPane({ agent, target }: { agent: string; target: Target | null }) {
-  const { transcript, error } = useSession(agent);
+  const { transcript, error, earlier } = useSession(agent);
+  // Preserve the picker's usual 50 turns without delaying the first remote chat page.
+  const filling = !error && transcript?.has_more && transcript.turns.length < HISTORY_PAGE;
+  useEffect(() => { if (filling) earlier(); }, [filling, earlier]);
   const [picked, setPicked] = useState<string>();
   const numbered: Numbered[] = (transcript?.turns ?? []).filter((t) => !!t.started_at).map((turn, i) => ({ turn, n: i + 1 }));
   const changed = numbered.filter((x) => x.turn.diff);
@@ -167,6 +171,7 @@ function ChangesPane({ agent, target }: { agent: string; target: Target | null }
   const at = chosen ? changed.indexOf(chosen) : -1;
 
   if (!transcript) return error ? <ErrorBox error={error} /> : <Blank text="加载中…" />;
+  if (filling && (!chosen || (target?.turn && chosen.turn.message_id !== target.turn))) return <Blank text="加载中…" />;
   if (!chosen) return <Blank text={`${displayName(transcript.agent)} 还没有改过文件。只读的轮次不显示在这里。`} />;
   const stat = chosen.turn.diff!;
   return (

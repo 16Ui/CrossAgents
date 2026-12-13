@@ -49,6 +49,7 @@ import { LiveExtras, type LiveTurn } from "../liveTurn";
 import { Ellipsis } from "lucide-react";
 import { PeerMessage, StateWord, useArmed } from "../parts";
 import { useSession, type TranscriptItem, type TranscriptTurn } from "../session";
+import { HISTORY_PAGE } from "../lib/sessionCache";
 import { reasonText } from "../lib/delivery";
 import { dismissNotice, useNotices } from "../notices";
 import { QuestionCards, pending, useQuestions } from "../questions";
@@ -153,7 +154,7 @@ export function SessionView({
   sideLabel?: string;
   rounds?: RoundMark[];
 }) {
-  const { transcript, error, reload, earlier } = useSession(name);
+  const { transcript, error, reload, earlier, loadingEarlier } = useSession(name);
   const tree = useRunTree();
   const agents = useAgents();
   const [draft, setDraft] = useState("");
@@ -325,7 +326,7 @@ export function SessionView({
         <ExecutionBar agent={agent} execution={execution.data?.execution} reload={execution.reload} />
         <NoticeBar agent={agent} />
         <LiveInfo.Provider value={live}>
-        <Conversation earlier={transcript.has_more ? earlier : undefined} key={agent.id} agent={agent} turns={turns.filter(inConversation)} switches={transcript.switches ?? []} handoffs={handoffsOf(ledRuns.data ?? [])} works={workDecisions(questions.data?.items ?? [], agent.id)} agents={everyone} tree={runs} top={top} rounds={rounds} focusMessageId={focusMessageId}>
+        <Conversation earlier={transcript.has_more ? { load: earlier, loading: loadingEarlier, error } : undefined} key={agent.id} agent={agent} turns={turns.filter(inConversation)} switches={transcript.switches ?? []} handoffs={handoffsOf(ledRuns.data ?? [])} works={workDecisions(questions.data?.items ?? [], agent.id)} agents={everyone} tree={runs} top={top} rounds={rounds} focusMessageId={focusMessageId}>
           {outgoing.map((m) => (
             <Sending key={m.key} message={m} agent={agent} />
           ))}
@@ -1114,7 +1115,6 @@ const LiveInfo = createContext<LiveTurn | undefined>(undefined);
 
 const Follow = createContext<{ el: RefObject<HTMLDivElement | null>; stick: RefObject<boolean> } | null>(null);
 
-const HISTORY_PAGE = 50;
 const findTurn = (element: HTMLElement, id: string) =>
   element.querySelector<HTMLElement>(`[data-turn="${CSS.escape(id)}"]`);
 
@@ -1133,7 +1133,7 @@ function Conversation({
   children,
 }: {
   agent: Agent;
-  earlier?: () => void;
+  earlier?: { load: () => void; loading?: boolean; error?: string };
   turns: TranscriptTurn[];
   switches: ModelSwitch[];
   /** The handoffs of the tasks in every run this agent leads. */
@@ -1206,7 +1206,10 @@ function Conversation({
   const jumpedRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!focusMessageId || jumpedRef.current === focusMessageId) return;
-    if (!turns.some((t) => t.message_id === focusMessageId)) { earlier?.(); return; }
+    if (!turns.some((t) => t.message_id === focusMessageId)) {
+      if (earlier && !earlier.loading && !earlier.error) earlier.load();
+      return;
+    }
     jumpedRef.current = focusMessageId;
     jumpTo(focusMessageId);
   }, [focusMessageId, turns]);
@@ -1244,7 +1247,12 @@ function Conversation({
       >
         <div className="convo-inner">
           {top}
-          {!first && earlier && <button type="button" className="ghost small conversation-earlier" onClick={() => { requestedBefore.current = turns[0]?.message_id; stick.current = false; earlier(); }}>加载更早的消息</button>}
+          {!first && earlier && (
+            <button type="button" className="ghost small conversation-earlier" disabled={earlier.loading} title={earlier.error}
+              onClick={() => { requestedBefore.current = turns[0]?.message_id; stick.current = false; earlier.load(); }}>
+              {earlier.loading ? "正在加载更早的消息…" : earlier.error ? "加载失败，点击重试" : "加载更早的消息"}
+            </button>
+          )}
           {first > 0 && (
             <button type="button" className="ghost small conversation-earlier" onClick={loadEarlier}>
               加载更早的消息（还有 {first} 回合）

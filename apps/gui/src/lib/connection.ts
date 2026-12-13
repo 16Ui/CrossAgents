@@ -2,6 +2,7 @@
 // and what a failed pairing means. Pure: the page renders these words, the tests pin them.
 
 import type { ConnectionState, PairStep, RemoteTarget, TunnelState } from "../bridge";
+import { pathWords } from "./link.ts";
 
 /** A colour a page gives a state; the sidebar's dot and the page's chips share it. */
 export type Tone = "ok" | "warn" | "danger" | "muted";
@@ -41,7 +42,7 @@ export function targetWords(target: RemoteTarget): string {
 export type StatusWords = { word: string; detail?: string; tone: Tone };
 
 const ports = (tunnel: TunnelState) =>
-  tunnel.localPort !== undefined && tunnel.remotePort !== undefined ? `本机 ${tunnel.localPort} → 中心 ${tunnel.remotePort}` : undefined;
+  tunnel.localPort != null && tunnel.remotePort != null ? `本机 ${tunnel.localPort} → 中心 ${tunnel.remotePort}` : undefined;
 
 /** 连接中 / 已连接 / 未连接：原因, with the forwards it uses. */
 export function tunnelWords(tunnel: TunnelState | undefined): StatusWords {
@@ -75,17 +76,18 @@ export function connectionWords(state: ConnectionState | undefined): ConnectionW
   };
 }
 
-/** The sidebar's one-line mark: 本机, or 远程 host and whether it is up. */
-export function markWords(state: ConnectionState | undefined): { text: string; tone: Tone; title: string } {
+/** Show the transport separately so a long host name cannot obscure its latency. */
+export function markWords(state: ConnectionState | undefined): { text: string; route?: string; tone: Tone; title: string } {
   const words = connectionWords(state);
   if (words.mode === "local") {
     if (state?.bundledHub === false) return { text: "本机 · 不带 hub", tone: "danger", title: "这个安装包不带 hub：在 设置 →「连接」 里连另一台电脑上的 hub" };
     return { text: "本机", tone: "ok", title: "这个窗口连的是本机的 hub；在设置 →「连接」里可以连到远处的中心" };
   }
+  const path = pathWords(state?.tunnel);
   const text = words.status === "已连接" ? words.label : `${words.label} · ${words.status}`;
   // 未连接 is red even when there is no tunnel yet (a pairing saved, not started).
   const tone = words.status === "未连接" ? "danger" : words.tone;
-  return { text, tone, title: [words.label, words.status, words.detail].filter(Boolean).join(" · ") };
+  return { text, route: path?.word, tone, title: [words.label, words.status, path?.word, words.detail].filter(Boolean).join(" · ") };
 }
 
 /** Why pairing failed, as far as the person can act on it. */

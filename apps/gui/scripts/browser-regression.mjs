@@ -189,6 +189,36 @@ async function runUiRegression(page, url) {
   assert(modalAfter.inner > modalBefore.inner && modalAfter.outer === modalBefore.outer && matrix.modal.boundary.outer === modalBefore.outer, "modal independence");
   assert(Object.values(matrix).every((row) => Object.values(row).every((p) => p.window === 0)), "no window displacement");
   if (!isBaseline) assert(returning < 100 && menu.reads === readBefore, "return mount retains models without another request");
+  if (!baseline) {
+    // A previously paired desktop can switch routes without redeeming another code.
+    for (const scenario of ["connection-link-remote", "connection-remote"]) {
+      await page.navigate(`${url}/?scenario=${scenario}&embed=1`);
+      await until("!!document.querySelector('[data-role=path]')");
+      const pairing = () => js("window.crossagents.connection.get().then(s => s.remote)");
+      const before = await pairing();
+      await js(`window.crossagents.request("POST", "/v1/link", JSON.stringify({
+        enabled: true, public_addr: "203.0.113.10:4433", relay: "https://relay.example.com"
+      }))`);
+      await js("document.querySelector('[data-action=read-route]').click()");
+      await until("document.querySelector('[data-field=route-address]')?.value === '203.0.113.10:4433'");
+      await js("document.querySelector('[data-action=save-route]').click()");
+      await until("document.querySelector('[data-role=path]')?.textContent.includes('公网直连 · 24 ms')");
+      await until("document.querySelector('[data-role=sidebar-path]')?.textContent.includes('公网直连 · 24 ms')");
+      const after = await pairing();
+      assert(after.deviceId === before.deviceId && after.pairedAt === before.pairedAt, "route change preserves pairing");
+      assert(after.link.custom_relay && after.link.relay === "https://relay.example.com", "fallback relay read from hub");
+      await js(`(() => {
+        const select = document.querySelector('[data-field=route-mode]');
+        select.value = "${before.via === "ssh" ? "ssh" : "auto"}";
+        select.dispatchEvent(new Event("change", {bubbles: true}));
+      })()`);
+      await js("document.querySelector('[data-action=save-route]').click()");
+      const label = before.via === "ssh" ? "SSH 隧道" : "经中继";
+      await until(`document.querySelector('[data-role=path]')?.textContent.includes("${label}")`);
+      assert(!(await pairing()).link?.public_addr, "return to previous route clears the preferred public address");
+    }
+    console.log("Public UDP, relay fallback and original SSH route passed");
+  }
   return {
     baseline: isBaseline ? "f69d86e" : undefined,
     catalogDelayMs: 800,

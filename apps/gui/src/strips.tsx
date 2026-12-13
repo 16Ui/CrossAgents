@@ -146,7 +146,7 @@ function useErrorReason(agent: Agent | undefined): Reason | undefined {
   useEffect(() => {
     if (!id || live) return;
     let on = true;
-    api.transcript(id).then(
+    api.transcript(id, 1, true).then(
       (t) => on && setFetched(t.error ? { message: t.error, exit: t.exit } : undefined),
       () => {},
     );

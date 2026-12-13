@@ -1,4 +1,4 @@
-// Pure live fold. Keep I/O and request generations in useSession.
+// Pure live fold. Keep I/O and request generations in SessionCache.
 import type { Event as HubEvent } from "@bindings/Event";
 import type { Transcript } from "@bindings/Transcript";
 import type { TranscriptItem } from "@bindings/TranscriptItem";

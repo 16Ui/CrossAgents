@@ -68,6 +68,9 @@ function ConnectionForm({ bridge, state }: { bridge: Bridge; state: ConnectionSt
   return (
     <>
       <CurrentSection state={state} />
+      {paired && bridge.setRoute && (
+        <RouteEditor key={paired.deviceId} paired={paired} setRoute={bridge.setRoute} online={state.mode === "remote" && state.tunnel?.status === "connected"} />
+      )}
 
       <section className="settings-section" data-section="guide">
         <div className="settings-head">
@@ -99,7 +102,7 @@ function ConnectionForm({ bridge, state }: { bridge: Bridge; state: ConnectionSt
                 <div className="setting-label">所在机器</div>
                 <div className="setting-hint mono">
                   {targetWords(paired.target)}
-                  {paired.via === "link" ? " · 配对码（内置打洞）" : " · SSH 隧道"}
+                  {paired.via === "link" ? paired.link?.public_addr ? " · 优先公网直连" : " · 自动打洞" : " · SSH 隧道"}
                 </div>
               </div>
             </div>
@@ -241,7 +244,7 @@ function PairingTransfer({ bridge }: { bridge: Bridge }) {
 function CurrentSection({ state }: { state: ConnectionState }) {
   const words = connectionWords(state);
   const paired = state.remote;
-  const path = paired?.via === "link" ? pathWords(state.tunnel) : undefined;
+  const path = pathWords(state.tunnel);
   return (
     <section className="settings-section">
       <div className="settings-head">
@@ -256,13 +259,16 @@ function CurrentSection({ state }: { state: ConnectionState }) {
                 ? state.bundledHub
                   ? "本机的 hub：它就在这台电脑上，退出 GUI 也照常运行。"
                   : "这个安装包不带 hub，只能连接另一台电脑上的 hub"
-                : `配对的设备：${paired?.deviceName}${paired ? ` · 配对于 ${when(paired.pairedAt)}` : ""}${paired?.via === "link" ? " · 内置打洞" : ""}`}
+                : `配对的设备：${paired?.deviceName}${paired ? ` · 配对于 ${when(paired.pairedAt)}` : ""}`}
             </div>
             {words.detail && <div className="setting-hint">{words.detail}</div>}
+            {paired?.link?.public_addr && state.tunnel?.path === "relay" && path && (
+              <div className="setting-hint">目前通过中继连接。请检查中心的 UDP 端口是否放行，调整后点「重新连接」。</div>
+            )}
           </div>
           <div className="row">
             {path && (
-              <span className={`chip small ${path.word === "直连" ? "ok" : ""}`} title={path.title} data-role="path">
+              <span className={`chip small ${state.tunnel?.path === "relay" ? "warn" : "ok"}`} title={path.title} data-role="path">
                 {path.word}
               </span>
             )}
@@ -270,6 +276,91 @@ function CurrentSection({ state }: { state: ConnectionState }) {
           </div>
         </div>
       </div>
+    </section>
+  );
+}
+
+function RouteEditor({ paired, online, setRoute }: {
+  paired: NonNullable<ConnectionState["remote"]>;
+  online: boolean;
+  setRoute: NonNullable<Bridge["setRoute"]>;
+}) {
+  const current = paired.via === "ssh" ? "ssh" : paired.link?.public_addr ? "public" : "auto";
+  const [mode, setMode] = useState<"auto" | "public" | "ssh">(current);
+  const [address, setAddress] = useState(paired.link?.public_addr ?? "");
+  const [relay, setRelay] = useState(paired.link?.custom_relay ? paired.link.relay ?? "" : "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [note, setNote] = useState<string>();
+  const needsSsh = paired.via === "ssh" && mode !== "ssh" && !online;
+
+  async function run(read: boolean) {
+    setBusy(true);
+    setNote(undefined);
+    setError(undefined);
+    try {
+      if (read) {
+        const status = await api.linkStatus();
+        if (!status.endpoint) throw new Error("请先在中心运行 crossagents link on，开启连接入口。");
+        setAddress(status.public_addr ?? "");
+        setRelay(status.custom_relay ?? "");
+        setMode(status.public_addr ? "public" : "auto");
+        setNote(status.public_addr ? "已填入中心公布的公网地址和中继设置。" : "中心没有公布公网地址，已填入自动打洞设置。");
+      } else {
+        await setRoute(paired.deviceId, mode === "ssh" ? { mode } : {
+          mode: "link", publicAddr: mode === "public" ? address.trim() : undefined, relay: relay.trim() || undefined,
+        });
+        setNote("已保存。连接后可在上方查看实际线路和延迟。");
+      }
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="settings-section" data-section="route">
+      <div className="settings-head">
+        <h2>连接线路</h2>
+        <button className="small" type="button" data-action="read-route" disabled={!online || busy} onClick={() => void run(true)}>读取中心设置</button>
+      </div>
+      <form className="setting-card conn-form route-form" onSubmit={(event) => { event.preventDefault(); void run(false); }}
+        onChange={() => { setNote(undefined); setError(undefined); }}>
+        <div className="conn-row">
+          <Field label="优先线路">
+            <select data-field="route-mode" value={mode} disabled={busy} onChange={(e) => setMode(e.target.value as typeof mode)}>
+              <option value="auto">自动打洞</option>
+              <option value="public">优先公网直连</option>
+              {(paired.via === "ssh" || paired.sshOrigin) && <option value="ssh">原 SSH 隧道</option>}
+            </select>
+          </Field>
+          {mode === "public" && (
+            <Field label="公网地址（UDP）">
+              <input data-field="route-address" required value={address} onChange={(e) => setAddress(e.target.value)} disabled={busy} placeholder="203.0.113.10:4433" spellCheck={false} />
+            </Field>
+          )}
+          {mode !== "ssh" && (
+            <Field label="备用中继（留空使用公共中继）">
+              <input data-field="route-relay" type="url" value={relay} onChange={(e) => setRelay(e.target.value)} disabled={busy} placeholder="https://relay.example.com" spellCheck={false} />
+            </Field>
+          )}
+        </div>
+        <div className="setting-hint">
+          {needsSsh ? "请先连上原 SSH 隧道，以便验证中心的身份。" :
+            mode === "public" ? "优先尝试指定的 UDP 地址，连不上时自动尝试打洞和中继。" :
+            mode === "ssh" ? `通过原来的 SSH 地址 ${targetWords(paired.target)} 连接。` :
+            "自动尝试直连，打洞不通时通过中继连接。自建中继地址应与中心一致。"}
+        </div>
+        <div className="setting-line guide-line">
+          <div className="setting-hint">验证成功后才切换，保留设备身份和会话。切换期间会短暂重连。</div>
+          <button type="submit" className="primary" data-action="save-route" disabled={busy || needsSsh || (mode === "public" && !address.trim())}>
+            {busy ? "处理中…" : "验证并保存"}
+          </button>
+        </div>
+        {note && <div role="status" className="setting-hint">{note}</div>}
+        <ErrorBox error={error} />
+      </form>
     </section>
   );
 }
@@ -374,7 +465,7 @@ function CodePairForm({ bridge, state }: { bridge: Bridge; state: ConnectionStat
             {preview && (
               <div className={`setting-hint code-preview ${preview.ok ? "ok" : "bad"}`} role="status" data-role="code-preview">
                 {preview.ok
-                  ? `中心：${preview.host} · 还剩 ${countdown(preview.expires, now)} 过期 · ${preview.relay ? "经中继能从外网连" : "码里没有中继：只能在同一局域网里连"}${preview.lan ? ` · 带 ${preview.lan} 个直连地址` : ""}`
+                  ? `中心：${preview.host} · 还剩 ${countdown(preview.expires, now)} 过期 · ${preview.publicAddr ? `优先公网直连 ${preview.publicAddr}` : preview.relay ? "可经中继连接" : "没有中继地址"}${preview.lan ? ` · 带 ${preview.lan} 个直连地址` : ""}`
                   : preview.error}
               </div>
             )}
@@ -580,20 +671,24 @@ function HostGuide() {
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [relay, setRelay] = useState("");
+  const [publicAddr, setPublicAddr] = useState("");
+  const [bindPort, setBindPort] = useState("");
   const [advanced, setAdvanced] = useState(false);
   const [details, setDetails] = useState(false);
   const [showCode, setShowCode] = useState(false);
   const [now, setNow] = useState(() => new Date());
-  const relayTouched = useRef(false);
+  const settingsTouched = useRef(false);
 
   const load = () =>
     api.linkStatus().then(
       (s) => {
         setStatus(s);
-        if (!relayTouched.current) setRelay(s.custom_relay ?? "");
-        if (s.custom_relay) {
-          setAdvanced(true);
-          setDetails(true);
+        if (!settingsTouched.current) {
+          setRelay(s.custom_relay ?? "");
+          setAdvanced(!!s.custom_relay);
+          setPublicAddr(s.public_addr ?? "");
+          setBindPort(s.bind_port && !s.public_addr?.endsWith(`:${s.bind_port}`) ? String(s.bind_port) : "");
+          if (s.custom_relay || s.public_addr) setDetails(true);
         }
       },
       (e) => setError(errorText(e)),
@@ -603,10 +698,10 @@ function HostGuide() {
   }, []);
   // While the relay is not up yet, look again every two seconds.
   useEffect(() => {
-    if (status?.state !== "starting") return;
+    if (status?.state !== "starting" && !(status?.state === "online" && !status.relay_connected)) return;
     const timer = setInterval(() => void load(), 2000);
     return () => clearInterval(timer);
-  }, [status?.state]);
+  }, [status?.state, status?.relay_connected]);
   useEffect(() => {
     if (!invite) return;
     const timer = setInterval(() => setNow(new Date()), 1000);
@@ -625,7 +720,16 @@ function HostGuide() {
     }
   }
 
-  const turnOn = () => run(() => api.setLink({ enabled: true, relay: relay.trim() || undefined }), setStatus);
+  const turnOn = () => run(async () => {
+    const address = publicAddr.trim() || undefined;
+    const port = address && bindPort ? Number(bindPort) : undefined;
+    if (port != null && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error("监听端口需在 1–65535 之间。");
+    return api.setLink({ enabled: true, relay: advanced && relay.trim() || undefined, public_addr: address, bind_port: port });
+  }, (s) => {
+    setStatus(s);
+    setInvite(undefined);
+    if (publicAddr.trim() && !s.public_addr) setError("当前 Hub 未启用公网地址，请更新 Hub 后重试。");
+  });
   const turnOff = () =>
     run(
       () => api.setLink({ enabled: false }),
@@ -658,7 +762,7 @@ function HostGuide() {
       <div className="settings-head">
         <h2>让别的电脑连进来</h2>
       </div>
-      <p className="settings-lead">不开端口、不用 SSH：开启内置打洞，生成一次性配对码，在另一台电脑上粘贴即可。</p>
+      <p className="settings-lead">默认自动打洞。中心有公网 IP 时，可在详情中填写公网地址，再生成一次性配对码。</p>
       <ErrorBox error={error} />
       <div className="setting-card">
         <ol className="guide-steps host-steps">
@@ -677,7 +781,7 @@ function HostGuide() {
                   </button>
                 ) : (
                   <>
-                    <button type="button" data-action="link-restart" disabled={busy} onClick={() => void turnOn()} title="用现在的代理和中继设置重新开启">
+                    <button type="button" data-action="link-restart" disabled={busy} onClick={() => void turnOn()} title="应用下方的地址和中继设置">
                       重新开启
                     </button>
                     <button type="button" data-action="link-off" disabled={busy} onClick={() => void turnOff()}>
@@ -688,7 +792,7 @@ function HostGuide() {
               </div>
             </div>
             <details className="link-details" open={details} onToggle={(e) => setDetails(e.currentTarget.open)}>
-              <summary>详情</summary>
+              <summary>详情与公网直连设置</summary>
               {detailRows.length > 0 && (
                 <dl className="link-detail-rows">
                   {detailRows.map((row) => (
@@ -699,8 +803,23 @@ function HostGuide() {
                   ))}
                 </dl>
               )}
+              <div className="conn-row">
+                <Field label="公网地址（可选）">
+                  <input data-field="public-addr" value={publicAddr} disabled={busy} onChange={(e) => {
+                    settingsTouched.current = true;
+                    setPublicAddr(e.target.value);
+                  }} placeholder="203.0.113.10:4433" spellCheck={false} />
+                </Field>
+                <Field label="本机 UDP 端口（默认同公网端口）">
+                  <input data-field="bind-port" type="number" min="1" max="65535" value={bindPort} disabled={busy || !publicAddr.trim()} onChange={(e) => {
+                    settingsTouched.current = true;
+                    setBindPort(e.target.value);
+                  }} placeholder="4433" />
+                </Field>
+              </div>
+              <div className="setting-hint">请放行对应的 UDP 端口。支持 IP:端口 和 [IPv6]:端口。修改后点「{on ? "重新开启" : "开启"}」生效。</div>
               <label className="field-check">
-                <input type="checkbox" checked={advanced} onChange={(e) => setAdvanced(e.target.checked)} disabled={busy} />
+                <input type="checkbox" checked={advanced} onChange={(e) => { settingsTouched.current = true; setAdvanced(e.target.checked); }} disabled={busy} />
                 自建中继
               </label>
               {advanced && (
@@ -709,7 +828,7 @@ function HostGuide() {
                     data-field="relay"
                     value={relay}
                     onChange={(e) => {
-                      relayTouched.current = true;
+                      settingsTouched.current = true;
                       setRelay(e.target.value);
                     }}
                     placeholder="https://relay.example.com"

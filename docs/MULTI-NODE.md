@@ -456,12 +456,14 @@ B1 之后节点机器上的 GUI 管的可能是本机 node（单干时是本机 
 
 已接系统 Tailscale（2026-11-10，人选了先接这条）：GUI 读本机已装的 Tailscale（`tailscale status --json`），在设置 →「连接」列出同一账号下的机器，点「用这个地址」填主机，连接仍走上面的 SSH 隧道。
 
-**内置打洞**（2026-11-10，run 44148f21 第二轮）：打洞做进了 CrossAgents 自己，用 iroh（按公钥拨号，先经中继、再尽量打通直连；打不通就一直经中继）。不装 Tailscale、不开端口、不用 SSH。
+**内置打洞与公网直连**。CrossAgents 用 iroh 按中心公钥建立加密连接。默认自动打洞，无法直连时通过中继转发，无需安装组网工具或配置 SSH。
+
+中心有公网 IP 时，可以用 `crossagents link on --public-addr 203.0.113.10:4433` 绑定固定 UDP 端口。配对码的可选字段 `p` 指定首选地址，兼容旧客户端的地址列表 `a` 也包含它。客户端先尝试指定地址，1.5 秒内无法建连则启用自动打洞和中继。已有设备可在「设置 → 连接 → 连接线路」读取中心设置并验证，保留原设备 ID 与凭据。端口映射、自建中继和线路状态见 [Linux 安装指南](INSTALL-LINUX.md#有公网-ip-的中心)。
 
 - 中心：hub 里的入口（[link.rs](../crates/hub/src/link.rs)），人在设置 →「连接」→「让别的电脑连进来」打开（或 `crossagents link on`），开关记在 `<home>/link.json`，密钥在 `<home>/link.key`（中心的 id 跟着它，hub 重启不变）。hub 仍只听 `127.0.0.1`：入口收到的每条流，第一行要么是一个设备 token（`tunnel`），要么是一次性配对码的密钥（`redeem`）；token 不是有效的客户端设备就关流，一个字节也不转给 hub。
 - 配对码：`POST /v1/link/invites`（admin）或 `crossagents link invite`。`ca1-` 加 base64url 的 JSON：中心 id、中继、直连地址（局域网的和发现到的公网地址）、密钥、主机名、过期时间。30 分钟、只能用一次、只存在 hub 内存里（hub 重启就作废）。兑换时 hub 签发一台 write 级客户端设备，和 `POST /v1/devices` 同一段代码。
-- 客户端：GUI 带的 `crossagents-link`。`redeem` 换 token，`connect` 在 `127.0.0.1` 起转发，GUI 照旧连本机端口；健康检查、退避重连、401 停止和 SSH 隧道是同一套（[remoteTunnel.cts](../apps/gui/electron/remoteTunnel.cts)）。配对码和 token 都从 stdin 给，不出现在命令行；token 加密保存同 SSH 方式。
-- 代理：hub 用自己的 `HTTPS_PROXY`，没有就用系统代理；GUI 起 crossagents-link 时用 Chromium 给中继地址解析出的系统代理。n0 的公共中继在海外，国内网络一般要代理；也可以填自建中继（iroh-relay），配对码会带上它，客户端也用它。
+- 桌面版通过随附的 `crossagents-link` 连接。`redeem` 兑换设备 token，`connect` 在 `127.0.0.1` 启动转发并上报实时路径和往返延迟。[桌面客户端](../apps/gui/src-tauri/src/remote.rs) 负责检查凭据、重连和保存配对。配对码和 token 都通过标准输入传递，设备 token 保存在系统凭据库中。
+- 中继连接可以用代理。Hub 优先读代理环境变量，缺省时检查系统代理。连接助手可读取代理环境变量。用 `--relay` 指定自建 iroh 中继时，配对码会带上该地址。
 - 信任：和 SSH 方式一样落在设备 token 上；配对码本身是一次性的凭据。中继看到的是加密后的 QUIC，看不到内容。吊销设备后，下一条流就被入口拒绝，客户端停止重连、要求重新配对。
 
 这一层不替代 §10 的 TLS 与证书指纹（A3）：hub 仍不对外开端口，入口只认 hub 自己签发的设备。

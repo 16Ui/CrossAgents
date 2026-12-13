@@ -2083,7 +2083,12 @@ function Machine({
         </button>
         <a className={`machine-name conn-where ${tone}`} href="#/settings/connection" title={title}>
           <OsIcon os={info?.machine?.os} size={14} />
-          <span className="text">{name}</span>
+          {words?.route ? (
+            <span className="machine-route">
+              <span className="text">{name}</span>
+              <span className="machine-via" data-role="sidebar-path">{words.route}</span>
+            </span>
+          ) : <span className="text">{name}</span>}
           {remote && host && <span className="machine-via">中心</span>}
           <span className={`dot ${tone === "muted" ? "off" : tone}`} />
         </a>

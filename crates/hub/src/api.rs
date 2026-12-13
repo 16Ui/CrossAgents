@@ -5440,9 +5440,10 @@ async fn set_link(
     Json(req): Json<crossagents_api_types::SetLinkRequest>,
 ) -> ApiResult<Json<crossagents_api_types::LinkStatus>> {
     let addr = hub_addr(&state)?;
+    let enabled = req.enabled;
     let status = state
         .link
-        .set(&state, addr, req.enabled, req.relay)
+        .set(&state, addr, req)
         .await
         .map_err(|err| {
             AppError::new(
@@ -5451,7 +5452,7 @@ async fn set_link(
                 format!("{err:#}"),
             )
         })?;
-    tracing::info!(enabled = req.enabled, "link: entrance switched");
+    tracing::info!(enabled, "link: entrance switched");
     Ok(Json(status))
 }
 

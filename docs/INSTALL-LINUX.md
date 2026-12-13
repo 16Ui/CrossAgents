@@ -35,3 +35,26 @@ CROSSAGENTS_NODE_TOKEN=<节点设备令牌>
 ```
 
 执行 `systemctl --user enable --now crossagents-node`。日志可用 `journalctl --user -u crossagents-node -f` 查看。若需要注销后继续运行，请根据主机策略启用该用户的 linger。
+
+## 有公网 IP 的中心
+
+使用支持公网直连的 Linux CLI、Hub 和 Windows 桌面版（含连接助手）。升级前已配对的设备可以继续用原设备身份，不需要重新生成配对码。
+
+1. 在云安全组和 Linux 防火墙中放行所选入站 **UDP** 端口。示例使用 4433，公网 IP 请替换成服务器的实际地址。Hub 的 HTTP 接口继续只监听本机。
+
+   ```bash
+   crossagents link on --public-addr 203.0.113.10:4433
+   crossagents link status
+   ```
+
+   IPv6 写成 `--public-addr '[2001:db8::10]:4433'`。如果外部 UDP 4433 映射到本机 UDP 5500，追加 `--bind-port 5500`。使用自建 iroh 中继时，在同一条 `link on` 命令里追加 `--relay https://relay.example.com`。省略中继参数时使用公共中继。每次 `link on` 都会用本次参数替换入口设置，保存在 `<home>/link.json`，Hub 重启后自动恢复。
+
+2. Windows 上打开「设置 → 连接 → 连接线路」，点「读取中心设置」，确认公网地址后点「验证并保存」。如果原来的配对码连接已离线，也能手动选「优先公网直连」并填写地址。原先通过 SSH 配对的设备需先连上原 SSH 隧道以读取公钥，之后也能选回「原 SSH 隧道」。
+
+   仅首次配对时在 Linux 上运行 `crossagents link invite`，把一次性配对码粘贴到 Windows 的连接页。配对码含密钥，有效期 30 分钟，请只发给自己的设备。
+
+3. 查看 Windows 的「现在连的是」。显示「公网直连」代表正在使用指定地址。每次建连先给这个地址 1.5 秒，失败则自动尝试打洞和中继。「直连」表示其他直连路径，「经中继」表示当前正在转发。若一直经中继，核对 UDP 放行、地址与端口映射，再点「重新连接」。Linux 上显示已监听仅说明本机绑定成功。
+
+界面的毫秒数为 QUIC 当前路径的往返延迟，SSH 模式显示经隧道请求 Hub 健康检查的响应时间。会话加载还受聊天记录大小、服务端处理和界面渲染影响。
+
+要恢复自动打洞，在中心运行 `crossagents link on`，然后在已有客户端重新读取并保存设置。要完全关闭入口，运行 `crossagents link off`。

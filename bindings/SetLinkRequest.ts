@@ -7,4 +7,12 @@ export type SetLinkRequest = { enabled: boolean,
 /**
  * A self-hosted relay (`https://relay.example.com`); empty or missing: n0's public relays.
  */
-relay?: string, };
+relay?: string,
+/**
+ * Prefer this IP:port before falling back to automatic hole punching and relays.
+ */
+public_addr?: string,
+/**
+ * Local UDP port for public_addr. Defaults to the advertised port.
+ */
+bind_port?: number, };

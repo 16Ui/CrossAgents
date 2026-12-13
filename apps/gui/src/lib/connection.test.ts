@@ -76,6 +76,8 @@ test("the sidebar mark is red whenever the remote tunnel is not up", () => {
   };
   const up = markWords({ ...base, tunnel: { status: "connected", localPort: 50123, remotePort: 7420 } });
   assert.equal(up.text, "远程 me@centre.example");
+  const relayed = markWords({ ...base, tunnel: { status: "connected", path: "relay", rttMs: 147 } });
+  assert.equal(relayed.route, "经中继 · 147 ms");
   assert.equal(up.tone, "ok");
   // A pairing saved but not started yet is still not connected, and reads red.
   const noTunnel = markWords(base);

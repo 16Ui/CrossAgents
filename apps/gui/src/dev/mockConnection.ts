@@ -2,6 +2,7 @@
 // Whether pairing works, why it fails and whether the tunnel drops are set by the options.
 
 import type { ConnectionState, CrossAgentsBridge, PairStep, RemoteTarget } from "../bridge";
+import { previewCode } from "../lib/link.ts";
 
 export type MockConnectionOptions = {
   bundledHub?: boolean;
@@ -68,8 +69,9 @@ export function createMockConnection(options: MockConnectionOptions = {}): MockC
         return;
       }
       const link = state.remote?.via === "link";
-      set({ ...state, tunnel: link ? { status: "connected", localPort: 50123, path: options.path ?? "relay" } : { status: "connected", localPort: 50123, remotePort: 7420 } });
-      if (link && !options.path) timer = setTimeout(() => state.tunnel?.status === "connected" && set({ ...state, tunnel: { ...state.tunnel, path: "direct" } }), 2_000);
+      const path = options.path ?? (state.remote?.link?.public_addr ? "public" : "relay");
+      set({ ...state, tunnel: link ? { status: "connected", localPort: 50123, path, rttMs: path === "relay" ? 184 : 24 } : { status: "connected", localPort: 50123, remotePort: 7420, path: "ssh", rttMs: 36 } });
+      if (link && !options.path && path === "relay") timer = setTimeout(() => state.tunnel?.status === "connected" && set({ ...state, tunnel: { ...state.tunnel, path: "direct", rttMs: 29 } }), 2_000);
       if (options.revoked) {
         timer = setTimeout(() => set({ ...state, tunnel: { ...state.tunnel!, status: "offline", reason: REVOKED, stopped: true } }), stepMs);
       } else if (options.dropAfterMs !== undefined) {
@@ -108,6 +110,7 @@ export function createMockConnection(options: MockConnectionOptions = {}): MockC
       return copy();
     },
     async pairCode(code, deviceName) {
+      const preview = previewCode(code);
       if (!code.trim().startsWith("ca1-")) throw new Error("这不是 CrossAgents 的配对码（配对码以 ca1- 开头）");
       step("redeem");
       await wait(stepMs * 2);
@@ -116,7 +119,8 @@ export function createMockConnection(options: MockConnectionOptions = {}): MockC
       state = {
         ...state,
         mode: "remote",
-        remote: { target: { host: "DESKTOP-CENTRE" }, via: "link", deviceName, deviceId: "dev-mock", pairedAt: new Date().toISOString() },
+        remote: { target: { host: "DESKTOP-CENTRE" }, via: "link", deviceName, deviceId: "dev-mock", pairedAt: new Date().toISOString(),
+          link: { public_addr: preview?.ok ? preview.publicAddr : undefined } },
       };
       step("forward");
       connect();
@@ -133,6 +137,16 @@ export function createMockConnection(options: MockConnectionOptions = {}): MockC
         state = { ...state, mode };
         connect();
       }
+      return copy();
+    },
+    async setRoute(deviceId, settings) {
+      const remote = state.remote;
+      if (!remote || remote.deviceId !== deviceId) throw new Error("配对已改变");
+      const sshOrigin = remote.via === "ssh" || remote.sshOrigin;
+      if (settings.mode === "ssh" && !sshOrigin) throw new Error("没有已验证的 SSH 地址");
+      const link = settings.mode === "link" ? { public_addr: settings.publicAddr, relay: settings.relay, custom_relay: !!settings.relay } : undefined;
+      set({ ...state, remote: { ...remote, via: settings.mode, sshOrigin, link } });
+      if (state.mode === "remote") connect();
       return copy();
     },
     async reconnect() {

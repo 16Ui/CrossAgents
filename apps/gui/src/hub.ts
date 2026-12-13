@@ -7,6 +7,7 @@ import type { Event as HubEvent } from "@bindings/Event";
 import type { PluginInfo } from "@bindings/PluginInfo";
 import { api, errorText, getBridge, refuseRequests } from "./api";
 import { ResourceCache } from "./lib/resourceCache";
+import { SessionCache } from "./lib/sessionCache";
 import { catalogEvent } from "./lib/catalogEvents";
 
 export type { HubEvent };
@@ -30,9 +31,14 @@ let transport: ConnectionStatus = "connecting";
 /** Numbers each check, so one for a stream that has since dropped is ignored. */
 let checks = 0;
 let connectionEpoch = 0;
+let mode: "local" | "remote" = "local";
+export const sessions = new SessionCache((key, limit, before) => api.transcript(key, limit, false, before));
+onHubEvent((event) => sessions.push(event));
 
 function setStatus(next: ConnectionStatus) {
+  const wasConnected = status === "connected";
   status = next;
+  if (wasConnected !== (next === "connected")) sessions.connect(next === "connected" ? mode : undefined);
   statusListeners.forEach((l) => l());
 }
 
@@ -106,6 +112,7 @@ export function startEvents() {
       const next = JSON.stringify([state.mode, state.remote?.deviceId, state.remote?.pairedAt, state.remote?.target]);
       if (identity !== next) {
         identity = next;
+        mode = state.mode;
         connectionEpoch++;
         pluginCatalog.reset();
         setTransport(transport);

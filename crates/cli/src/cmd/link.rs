@@ -15,6 +15,12 @@ pub enum LinkCommand {
         /// A self-hosted relay (`https://relay.example.com`) instead of n0's public ones.
         #[arg(long)]
         relay: Option<String>,
+        /// Public UDP socket, e.g. 203.0.113.20:4433 or [2001:db8::1]:4433.
+        #[arg(long)]
+        public_addr: Option<std::net::SocketAddr>,
+        /// Local UDP port if different from the public port.
+        #[arg(long, requires = "public_addr", value_parser = clap::value_parser!(u16).range(1..))]
+        bind_port: Option<u16>,
     },
     /// Closes the entrance; pairing codes not used yet stop working.
     Off,
@@ -30,16 +36,27 @@ pub async fn run(ctx: &Context, cmd: LinkCommand) -> Result<()> {
             let status: LinkStatus = client.get("/v1/link").await?;
             print_status(ctx, &status)
         }
-        LinkCommand::On { relay } => {
+        LinkCommand::On {
+            relay,
+            public_addr,
+            bind_port,
+        } => {
             let status: LinkStatus = client
                 .post(
                     "/v1/link",
                     &SetLinkRequest {
                         enabled: true,
                         relay,
+                        public_addr: public_addr.map(|a| a.to_string()),
+                        bind_port,
                     },
                 )
                 .await?;
+            if public_addr.is_some() && status.public_addr.is_none() {
+                anyhow::bail!(
+                    "The running Hub did not enable a public address. Update the Hub first."
+                );
+            }
             print_status(ctx, &status)
         }
         LinkCommand::Off => {
@@ -49,6 +66,8 @@ pub async fn run(ctx: &Context, cmd: LinkCommand) -> Result<()> {
                     &SetLinkRequest {
                         enabled: false,
                         relay: None,
+                        public_addr: None,
+                        bind_port: None,
                     },
                 )
                 .await?;
@@ -88,6 +107,12 @@ fn print_status(ctx: &Context, status: &LinkStatus) -> Result<()> {
     if let Some(endpoint) = &status.endpoint {
         println!("endpoint: {endpoint}");
     }
+    if let Some(public) = &status.public_addr {
+        println!(
+            "public:   {public} (UDP, local port {})",
+            status.bind_port.unwrap_or_default()
+        );
+    }
     if let Some(relay) = &status.relay {
         let up = if status.relay_connected {
             "connected"
@@ -122,6 +147,22 @@ mod tests {
                 "crossagents",
                 "link",
                 "on",
+                "--public-addr",
+                "203.0.113.9:4433",
+                "--bind-port",
+                "4545",
+            ],
+            vec![
+                "crossagents",
+                "link",
+                "on",
+                "--public-addr",
+                "[2001:db8::1]:4433",
+            ],
+            vec![
+                "crossagents",
+                "link",
+                "on",
                 "--relay",
                 "https://relay.example.com",
             ],
@@ -130,5 +171,16 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_ok());
         }
+        assert!(Cli::try_parse_from(["crossagents", "link", "on", "--bind-port", "4433"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "crossagents",
+                "link",
+                "on",
+                "--public-addr",
+                "hostname:4433"
+            ])
+            .is_err()
+        );
     }
 }

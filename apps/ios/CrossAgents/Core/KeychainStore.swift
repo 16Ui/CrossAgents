@@ -7,6 +7,7 @@ struct PairingRecord: Codable, Sendable, Equatable {
     var relay: String?
     var customRelay: Bool
     var addrs: [String]
+    var publicAddr: String? = nil
     var host: String
     var deviceId: String
     var deviceName: String

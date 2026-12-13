@@ -100,6 +100,14 @@ pub struct LinkStatus {
     #[serde(default)]
     #[ts(optional)]
     pub custom_relay: Option<String>,
+    /// Advertised UDP socket for a direct-first connection. Absent on automatic links.
+    #[serde(default)]
+    #[ts(optional)]
+    pub public_addr: Option<String>,
+    /// UDP port bound on the Hub, which may differ from the public port behind NAT.
+    #[serde(default)]
+    #[ts(optional)]
+    pub bind_port: Option<u16>,
     /// The proxy the hub reaches the relay through (`host:port`, no password).
     #[serde(default)]
     #[ts(optional)]
@@ -130,6 +138,14 @@ pub struct SetLinkRequest {
     #[serde(default)]
     #[ts(optional)]
     pub relay: Option<String>,
+    /// Prefer this IP:port before falling back to automatic hole punching and relays.
+    #[serde(default)]
+    #[ts(optional)]
+    pub public_addr: Option<String>,
+    /// Local UDP port for public_addr. Defaults to the advertised port.
+    #[serde(default)]
+    #[ts(optional)]
+    pub bind_port: Option<u16>,
 }
 
 /// `POST /v1/link/invites` (admin): optional parameters for a one-time pairing code.

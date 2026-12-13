@@ -398,6 +398,8 @@ export class MockBridge implements CrossAgentsBridge {
 
   private linkSince = Date.now();
   private linkRelay: string | undefined;
+  private publicAddr?: string;
+  private bindPort?: number;
   private linkInvites = 0;
 
   /** `GET /v1/link` as the scene's `link` says. */
@@ -407,7 +409,9 @@ export class MockBridge implements CrossAgentsBridge {
     const online = enabled && !link?.stuck && Date.now() - this.linkSince >= (link?.startMs ?? 1200);
     return {
       enabled,
-      state: !enabled ? "off" : online ? "online" : "starting",
+      state: !enabled ? "off" : online || this.publicAddr ? "online" : "starting",
+      public_addr: this.publicAddr,
+      bind_port: this.bindPort,
       ...(enabled ? { endpoint: "5f1c0a3e9b7d42c8a6e1f0b9d3c7e2a48b6f1d0c9e3a7b5d2f8c4e6a1b9d0f3e" } : {}),
       ...(enabled ? { relay: this.linkRelay ?? "https://aps1-1.relay.n0.iroh-canary.iroh.link./" } : {}),
       relay_connected: online,
@@ -1236,18 +1240,20 @@ export class MockBridge implements CrossAgentsBridge {
 
     if (method === "POST") {
       if (p === "/v1/link") {
-        const req = (body ?? {}) as { enabled?: boolean; relay?: string };
+        const req = (body ?? {}) as { enabled?: boolean; relay?: string; public_addr?: string; bind_port?: number };
         const link = (s.link ??= {});
         link.enabled = !!req.enabled;
         this.linkSince = Date.now();
         this.linkRelay = req.relay?.trim() || undefined;
+        this.publicAddr = req.public_addr;
+        this.bindPort = req.bind_port ?? (this.publicAddr ? Number(this.publicAddr.split(":").at(-1)) : undefined);
         if (!link.enabled) this.linkInvites = 0;
         return json(200, this.linkStatus());
       }
       if (p === "/v1/link/invites") {
         if (!s.link?.enabled) return json(409, { error: { code: "conflict", message: "内置打洞没有开启：先在 设置 →「连接」里打开它" } });
         this.linkInvites += 1;
-        return json(200, { code: mockInviteCode(this.linkRelay), expires_at: new Date(Date.now() + 30 * 60_000).toISOString() });
+        return json(200, { code: mockInviteCode(this.linkRelay, this.publicAddr), expires_at: new Date(Date.now() + 30 * 60_000).toISOString() });
       }
       if (p === "/v1/hub/update/check") {
         const ver = s.version ?? __BUILD__.version;
@@ -2139,12 +2145,13 @@ function runHistory(s: MockState, detail: RunDetail): RunHistory {
 }
 
 /** A pairing code as the hub makes it (crates/link/src/lib.rs `Invite`), valid for 30 minutes. */
-export function mockInviteCode(relay?: string): string {
+export function mockInviteCode(relay?: string, publicAddr?: string): string {
   const invite = {
     e: "5f1c0a3e9b7d42c8a6e1f0b9d3c7e2a48b6f1d0c9e3a7b5d2f8c4e6a1b9d0f3e",
     r: relay ?? "https://aps1-1.relay.n0.iroh-canary.iroh.link./",
     ...(relay ? { c: true } : {}),
-    a: ["192.168.1.20:51820"],
+    p: publicAddr,
+    a: [...(publicAddr ? [publicAddr] : []), "192.168.1.20:51820"],
     s: "mock0secret0mock0secret0mock0secret0mock0secret0",
     h: "DESKTOP-CENTRE",
     x: Math.floor(Date.now() / 1000) + 30 * 60,

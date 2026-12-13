@@ -32,10 +32,15 @@ struct Config {
     enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_addr: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bind_port: Option<u16>,
 }
 
 pub struct LinkService {
     home: PathBuf,
+    changes: Mutex<()>,
     inner: Mutex<Inner>,
     /// sha256(secret) → (when it expires, granted device level).
     invites: Mutex<HashMap<String, (DateTime<Utc>, DeviceLevel)>>,
@@ -58,6 +63,7 @@ impl LinkService {
     pub fn new(home: &Path) -> Self {
         Self {
             home: home.to_path_buf(),
+            changes: Mutex::new(()),
             inner: Mutex::default(),
             invites: Mutex::default(),
         }
@@ -99,19 +105,69 @@ impl LinkService {
         &self,
         state: &Arc<AppState>,
         hub: SocketAddr,
-        enabled: bool,
-        relay: Option<String>,
+        request: crossagents_api_types::SetLinkRequest,
     ) -> anyhow::Result<LinkStatus> {
+        let _lock = self.changes.lock().await;
+        let crossagents_api_types::SetLinkRequest {
+            enabled,
+            relay,
+            public_addr,
+            bind_port,
+        } = request;
         let relay = relay.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
         if let Some(url) = &relay {
-            url.parse::<iroh::RelayUrl>()
-                .map_err(|e| anyhow::anyhow!("中继地址无效（{url}）：{e}"))?;
+            let parsed = url
+                .parse::<iroh::RelayUrl>()
+                .map_err(|e| anyhow::anyhow!("中继地址无效：{e}"))?;
+            anyhow::ensure!(
+                matches!(parsed.scheme(), "https" | "http")
+                    && parsed.has_host()
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && parsed.fragment().is_none(),
+                "自建中继应为不含账号密码的 HTTP 或 HTTPS 地址"
+            );
         }
-        let config = Config { enabled, relay };
+        let public_addr = public_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::parse::<SocketAddr>)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("公网地址应为 IP:端口 或 [IPv6]:端口"))?;
+        if let Some(addr) = public_addr {
+            anyhow::ensure!(
+                addr.port() != 0
+                    && !addr.ip().is_unspecified()
+                    && !addr.ip().is_multicast()
+                    && addr.ip() != std::net::Ipv4Addr::BROADCAST,
+                "公网地址和 UDP 端口必须有效"
+            );
+        }
+        anyhow::ensure!(
+            bind_port.is_none() || (public_addr.is_some() && bind_port != Some(0)),
+            "设置监听端口还需填写公网地址，端口范围为 1–65535"
+        );
+        let config = Config {
+            enabled,
+            relay,
+            public_addr,
+            bind_port: bind_port.or(public_addr.map(|a| a.port())),
+        };
+        let previous = self.config();
         self.save(&config)?;
         self.stop().await;
         if enabled {
             self.start(state, hub, &config).await;
+            let failure = self.inner.lock().await.error.clone();
+            if let Some(reason) = failure {
+                // Do not strand previously paired clients when the selected UDP port is busy.
+                self.save(&previous)?;
+                if previous.enabled {
+                    self.start(state, hub, &previous).await;
+                }
+                anyhow::bail!("无法开启连接入口，已恢复原设置：{reason}");
+            }
         } else {
             self.invites.lock().await.clear();
         }
@@ -127,7 +183,12 @@ impl LinkService {
             relay: config.relay.as_deref().and_then(|r| r.parse().ok()),
         };
         let endpoint = match crossagents_link::load_or_create_key(&self.key_file()) {
-            Ok(key) => crossagents_link::bind(Some(key), true, &network).await,
+            Ok(key) => {
+                let public = config
+                    .public_addr
+                    .map(|addr| (addr, config.bind_port.unwrap_or(addr.port())));
+                crossagents_link::bind_with_public_addr(Some(key), true, &network, public).await
+            }
             Err(err) => Err(err),
         };
         let endpoint = match endpoint {
@@ -182,6 +243,8 @@ impl LinkService {
             relay: None,
             relay_connected: false,
             custom_relay: config.relay.clone(),
+            public_addr: config.public_addr.map(|a| a.to_string()),
+            bind_port: config.bind_port,
             proxy: None,
             error: inner.error.clone(),
             pending_invites: pending,
@@ -193,7 +256,7 @@ impl LinkService {
                 status.relay = Some(url);
                 status.relay_connected = connected;
             }
-            status.state = if status.relay_connected {
+            status.state = if status.relay_connected || config.public_addr.is_some() {
                 LinkState::Online
             } else {
                 LinkState::Starting
@@ -206,6 +269,8 @@ impl LinkService {
 
     /// A new one-time pairing code. Refused while the entrance is not running.
     pub async fn invite(&self, host: String, level: DeviceLevel) -> anyhow::Result<LinkInvite> {
+        let _lock = self.changes.lock().await;
+        let config = self.config();
         let endpoint = {
             let inner = self.inner.lock().await;
             let Some(running) = &inner.running else {
@@ -215,11 +280,18 @@ impl LinkService {
         };
         // Right after it opens the endpoint has no relay yet: give it a moment, so the code
         // carries where to find the hub. Without one the LAN addresses still work.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), endpoint.online()).await;
+        if config.public_addr.is_none() {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(10), endpoint.online()).await;
+        }
         let relay = crossagents_link::relay_status(&endpoint).map(|(url, _)| url);
-        let addrs = crossagents_link::direct_addrs(&endpoint);
+        let mut addrs = crossagents_link::direct_addrs(&endpoint);
+        if let Some(addr) = config.public_addr {
+            let addr = addr.to_string();
+            addrs.retain(|a| a != &addr);
+            addrs.insert(0, addr);
+        }
         let endpoint = endpoint.id().to_string();
-        let config = self.config();
         let custom = config.relay.is_some();
         // 122 random bits: it only has to outlast 30 minutes of guessing over the relay.
         let secret = uuid::Uuid::new_v4().simple().to_string();
@@ -244,6 +316,7 @@ impl LinkService {
             endpoint,
             relay: if custom { config.relay.clone() } else { relay },
             custom_relay: custom,
+            public_addr: config.public_addr,
             addrs,
             secret,
             host,
@@ -391,18 +464,25 @@ mod tests {
     async fn codes_are_taken_once_and_expire() {
         let dir = tempfile::tempdir().unwrap();
         let link = LinkService::new(dir.path());
-        assert!(link.invite("x".into(), DeviceLevel::Write).await.is_err(), "not running");
-        link.invites
-            .lock()
-            .await
-            .insert(digest("live"), (Utc::now() + Duration::minutes(1), DeviceLevel::Admin));
-        link.invites
-            .lock()
-            .await
-            .insert(digest("old"), (Utc::now() - Duration::minutes(1), DeviceLevel::Write));
+        assert!(
+            link.invite("x".into(), DeviceLevel::Write).await.is_err(),
+            "not running"
+        );
+        link.invites.lock().await.insert(
+            digest("live"),
+            (Utc::now() + Duration::minutes(1), DeviceLevel::Admin),
+        );
+        link.invites.lock().await.insert(
+            digest("old"),
+            (Utc::now() - Duration::minutes(1), DeviceLevel::Write),
+        );
         assert_eq!(link.take("live").await, Some(DeviceLevel::Admin));
         assert_eq!(link.take("live").await, None, "a code works once");
-        assert_eq!(link.take("old").await, None, "an expired code does not work");
+        assert_eq!(
+            link.take("old").await,
+            None,
+            "an expired code does not work"
+        );
         assert_eq!(link.take("never").await, None);
         assert_eq!(link.status().await.state, LinkState::Off);
     }

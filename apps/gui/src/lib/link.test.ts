@@ -29,6 +29,23 @@ test("countdown and steps", () => {
   assert.equal(codeStepIndex(undefined), -1);
 });
 
+test("public UDP can be available before any relay, and only the active path reports latency", () => {
+  const publicAddr = "[2001:db8::10]:4433";
+  const preview = previewCode(code({ p: publicAddr, r: undefined }), now);
+  assert.ok(preview?.ok && !preview.relay);
+  assert.equal(preview.publicAddr, publicAddr);
+  const status: LinkStatus = { enabled: true, state: "online", public_addr: publicAddr, bind_port: 5500, relay_connected: false, pending_invites: 0 };
+  assert.equal(entranceWords(status).word, "已监听");
+  const rows = linkDetails(status);
+  assert.equal(rows[0].value, publicAddr);
+  assert.equal(rows[1].value, "UDP 5500");
+  assert.match(rows[2].value, /未连上/);
+  assert.equal(pathWords({ status: "connected", path: "public", rttMs: 0 })?.word, "公网直连 · 0 ms");
+  assert.equal(pathWords({ status: "connected", path: "relay", rttMs: 193 })?.word, "经中继 · 193 ms");
+  assert.equal(pathWords({ status: "connected", path: "ssh", rttMs: 37 })?.word, "SSH 隧道 · 37 ms");
+  assert.equal(pathWords({ status: "offline", path: "public", rttMs: 10 }), undefined);
+});
+
 test("the entrance says what to do in each state", () => {
   const base: LinkStatus = { enabled: true, state: "off", relay_connected: false, pending_invites: 0 };
   assert.equal(entranceWords(undefined).word, "读取中");

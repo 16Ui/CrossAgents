@@ -21,16 +21,18 @@ export type UpdateState =
  * of `~/.ssh/config`; `command` is the `crossagents` to run there when it is not found by itself.
  */
 export type RemoteTarget = { host: string; user?: string; sshPort?: number; command?: string };
-/** The SSH tunnel to the remote hub. `stopped`: it no longer retries (revoked, or re-pair needed). */
+/** Tunnel to the remote hub. `stopped`: it no longer retries (revoked, or re-pair needed). */
 export type TunnelState = {
   status: "connecting" | "connected" | "offline";
   localPort?: number;
   remotePort?: number;
   reason?: string;
   stopped?: boolean;
-  /** Hole punching only: "direct" once it won, "relay" while the relay carries the traffic. */
-  path?: "direct" | "relay";
+  /** Actual transport, independent of the configured preference. */
+  path?: "direct" | "public" | "relay" | "ssh";
+  rttMs?: number;
 };
+export type RouteSettings = { mode: "ssh" } | { mode: "link"; publicAddr?: string; relay?: string };
 /** How the remote hub is reached: an SSH tunnel, or the built-in hole punching (a pairing code). */
 export type Via = "ssh" | "link";
 /** Local mode (this machine's hub) or remote mode (a paired hub elsewhere). Never carries the token. */
@@ -38,7 +40,11 @@ export type ConnectionState = {
   mode: "local" | "remote";
   /** Packaged: the hub executable is present; development: true. */
   bundledHub: boolean;
-  remote?: { target: RemoteTarget; via: Via; deviceName: string; deviceId: string; pairedAt: string };
+  remote?: {
+    target: RemoteTarget; via: Via; deviceName: string; deviceId: string; pairedAt: string;
+    sshOrigin?: boolean;
+    link?: { public_addr?: string; relay?: string; custom_relay?: boolean };
+  };
   tunnel?: TunnelState;
   defaultDeviceName: string;
   /** In remote mode, also register this machine as an execution node so its local CLIs are usable. */
@@ -265,6 +271,7 @@ export interface CrossAgentsBridge {
     pairCode(code: string, deviceName: string): Promise<ConnectionState>;
     use(mode: "local" | "remote"): Promise<ConnectionState>;
     setShareNode?(enabled: boolean): Promise<ConnectionState>;
+    setRoute?(deviceId: string, settings: RouteSettings): Promise<ConnectionState>;
     reconnect(): Promise<ConnectionState>;
     /** Forgets the pairing here only; the device stays on the hub until revoked there. */
     forget(): Promise<ConnectionState>;

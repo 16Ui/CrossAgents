@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { api } from "../src/api";
 import { startEvents, useHubData, usePlugins } from "../src/hub";
+import { useSession } from "../src/session";
 import { useQuota } from "../src/views/Quota";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -41,6 +42,10 @@ let quota: ReturnType<typeof useQuota>;
 function QuotaProbe() {
   quota = useQuota();
   return null;
+}
+function SessionProbe({ id }: { id: string }) {
+  const { transcript } = useSession(id);
+  return <span>{transcript?.turns[0]?.input ?? "loading"}</span>;
 }
 let root = createRoot(document.getElementById("root")!);
 const tick = async (ms = 0) => { await act(async () => { await delay(ms); }); };
@@ -142,6 +147,42 @@ async function run() {
   assert(quotaReads === 2, "restoring the visible window refreshes quota");
   await act(async () => root.unmount());
   checks.push("background quota requests paused / foreground quota refresh resumes");
+
+  // Use the real API, hook, and event subscription, with the tunnel responses held back.
+  const requests: string[] = [];
+  const replies: ReturnType<typeof deferred<{ status: number; body: string }>>[] = [];
+  Object.assign(window.crossagents!, {
+    request(_method: string, path: string) {
+      const reply = deferred<{ status: number; body: string }>();
+      requests.push(path);
+      replies.push(reply);
+      return reply.promise;
+    },
+  });
+  const respond = (index: number, id: string, input: string) => replies[index].resolve({
+    status: 200,
+    body: JSON.stringify({ agent: { id }, turns: [{ input }], delivery: { state: "idle", queued: 0 }, last_seq: 1 }),
+  });
+  const el = document.getElementById("root")!;
+  root = createRoot(el);
+  const open = (id: string) => act(async () => {
+    root.render(<React.StrictMode key={id}><SessionProbe id={id} /><SessionProbe id={id} /></React.StrictMode>);
+  });
+  await open("a");
+  assert(requests.length === 1 && requests[0] === "/v1/agents/a/transcript?limit=12&slim=false&include_active=true", "two remote views share a 12-turn first page");
+  await act(async () => respond(0, "a", "one"));
+  assert(el.textContent === "oneone", "both views received chat A");
+  await open("b");
+  assert(el.textContent === "loadingloading", "no flash of chat A in chat B");
+  await open("a");
+  assert(el.textContent === "oneone" && requests.length === 2, "return to A renders synchronously with B still pending");
+  await act(async () => identity(connection("another")));
+  assert(el.textContent === "loadingloading" && requests.length === 3, "the new hub cannot see A's cached transcript");
+  await act(async () => respond(1, "b", "old"));
+  await act(async () => respond(2, "a", "new"));
+  assert(el.textContent === "newnew", "the new hub owns both mounted views");
+  await act(async () => root.unmount());
+  checks.push("remote transcript request sharing / instant return during a slow read / hub switch");
   return { checks, reads, dataReads };
 }
 Object.assign(window, { regression: run().then((result) => ({ ok: true, ...result }), (error) => ({ ok: false, error: String(error), checks })) });

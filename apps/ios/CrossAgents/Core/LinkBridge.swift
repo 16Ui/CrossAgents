@@ -60,6 +60,7 @@ private struct RedeemResponse: Decodable {
         let relay: String?
         let custom_relay: Bool?
         let addrs: [String]?
+        let public_addr: String?
     }
     let ok: Bool
     let error: String?
@@ -71,6 +72,7 @@ private struct TunnelStartConfig: Encodable {
     let relay: String?
     let custom_relay: Bool
     let addrs: [String]
+    let public_addr: String?
     let token: String
     let proxy: String?
 }
@@ -176,6 +178,7 @@ enum LinkBridge {
                 relay: paired.relay,
                 customRelay: paired.custom_relay ?? false,
                 addrs: paired.addrs ?? [],
+                publicAddr: paired.public_addr,
                 host: paired.host.isEmpty ? "CrossAgents 中心" : paired.host,
                 deviceId: paired.device.id,
                 deviceName: paired.device.name,
@@ -212,6 +215,7 @@ final class TunnelRunner: @unchecked Sendable {
             relay: record.relay,
             custom_relay: record.customRelay,
             addrs: record.addrs,
+            public_addr: record.publicAddr,
             token: record.token,
             proxy: proxy
         )

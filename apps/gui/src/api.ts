@@ -425,7 +425,11 @@ export const api = {
   updateProfile: (key: string, profile: AgentProfile) => request<Agent>("POST", `/v1/agents/${enc(key)}/profile`, profile),
   /** Which Claude settings the agent loads, from its next session. */
   agentSettings: (key: string, req: AgentSettingsRequest) => request<Agent>("POST", `/v1/agents/${enc(key)}/settings`, req),
-  transcript: (key: string, limit?: number, slim = false) => request<Transcript>("GET", `/v1/agents/${enc(key)}/transcript${limit ? `?limit=${limit}&slim=${slim}&include_active=true` : ""}`),
+  transcript: (key: string, limit?: number, slim = false, before?: string) => {
+    const cursor = before ? `before=${enc(before)}` : "include_active=true";
+    const query = limit ? `?limit=${limit}&slim=${slim}&${cursor}` : "";
+    return request<Transcript>("GET", `/v1/agents/${enc(key)}/transcript${query}`);
+  },
   /** One file sent to the agent, base64 (supports optional chunked offset/limit). */
   attachment: (key: string, id: string, opts?: { offset?: number; limit?: number }) => {
     const q = new URLSearchParams();

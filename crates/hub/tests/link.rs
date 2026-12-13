@@ -168,9 +168,23 @@ async fn the_entrance_is_admin_and_codes_name_the_hub() {
 #[tokio::test]
 #[ignore = "uses the network (n0 relays)"]
 async fn pair_by_code_and_tunnel_until_revoked() {
+    check_tunnel(None).await;
+}
+
+#[tokio::test]
+async fn fixed_udp_pairs_and_tunnels_without_waiting_for_a_relay() {
+    let port = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    check_tunnel(Some(format!("127.0.0.1:{port}"))).await;
+}
+
+async fn check_tunnel(public_addr: Option<String>) {
     let t = TestHub::start().await;
     t.request(Method::POST, "/v1/link", &t.hub.token)
-        .json(&json!({ "enabled": true }))
+        .json(&json!({ "enabled": true, "public_addr": public_addr }))
         .send()
         .await
         .unwrap()
@@ -186,6 +200,14 @@ async fn pair_by_code_and_tunnel_until_revoked() {
         .await
         .unwrap();
     let invite = Invite::decode(&invite.code).unwrap();
+    if let Some(addr) = &public_addr {
+        let status = t.status().await;
+        assert_eq!(status.state, LinkState::Online);
+        assert_eq!(status.public_addr.as_ref(), Some(addr));
+        assert_eq!(status.bind_port, Some(invite.public_addr.unwrap().port()));
+        assert_eq!(&invite.addrs[0], addr);
+        assert_eq!(&invite.public_addr.unwrap().to_string(), addr);
+    }
     let paired = crossagents_link::redeem(&invite, "mac-gui", Some("macos"), None)
         .await
         .unwrap();
@@ -219,6 +241,23 @@ async fn pair_by_code_and_tunnel_until_revoked() {
         .await
         .unwrap();
     assert_eq!(info.status(), StatusCode::OK);
+    if public_addr.is_some() {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while let Some(event) = rx.recv().await {
+                if let Event::Metrics {
+                    direct: true,
+                    public: true,
+                    ..
+                } = event
+                {
+                    return;
+                }
+            }
+            panic!("missing public path event");
+        })
+        .await
+        .unwrap();
+    }
 
     t.request(
         Method::DELETE,
@@ -248,6 +287,45 @@ async fn pair_by_code_and_tunnel_until_revoked() {
     .await
     .unwrap_or(false);
     assert!(revoked, "the forward reports the revoked device");
+    t.hub.shutdown();
+    t.hub.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_or_busy_public_port_preserves_the_working_entrance() {
+    let t = TestHub::start().await;
+    let busy = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let busy_port = busy.local_addr().unwrap().port();
+    let original = t
+        .request(Method::POST, "/v1/link", &t.hub.token)
+        .json(&json!({"enabled":true}))
+        .send()
+        .await
+        .unwrap()
+        .json::<LinkStatus>()
+        .await
+        .unwrap();
+    assert!(original.endpoint.is_some());
+    for bad in [
+        json!({"enabled":true,"public_addr":"no port"}),
+        json!({"enabled":true,"public_addr":"0.0.0.0:4433"}),
+        json!({"enabled":true,"public_addr":"192.0.2.1:0"}),
+        json!({"enabled":true,"bind_port":1234}),
+        json!({"enabled":true,"relay":"ftp://relay.example.com"}),
+        json!({"enabled":true,"relay":"https://user:pass@relay.example.com"}),
+        json!({"enabled":true,"public_addr":"192.0.2.1:4433","bind_port":busy_port}),
+    ] {
+        let res = t
+            .request(Method::POST, "/v1/link", &t.hub.token)
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+        let status = t.status().await;
+        assert_eq!(status.endpoint, original.endpoint);
+        assert!(status.public_addr.is_none());
+    }
     t.hub.shutdown();
     t.hub.wait().await.unwrap();
 }
