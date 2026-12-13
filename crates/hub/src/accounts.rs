@@ -1,5 +1,7 @@
 //! Account management (docs/tasks/M5.md): accounts, live status, token usage and login.
 
+mod catalog;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -279,6 +281,15 @@ impl Accounts {
         provider.forget_status(&account);
         self.refresh_status(account.clone(), provider);
         Ok(account)
+    }
+
+    /// Push notifications consume the status that triggered the event without probing the CLI.
+    pub(crate) fn cached_status(&self, id: &str) -> Option<AccountStatus> {
+        self.statuses
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|(_, status)| status.clone())
     }
 
     /// Collects sanitized quota & model snapshots for all local accounts managed by this
@@ -1281,175 +1292,6 @@ impl Accounts {
         });
     }
 
-    /// Start one read per login. The picker uses the previous snapshot immediately.
-    /// Explicit account reads join the same request, including when a client disconnects.
-    fn read_models(
-        &self,
-        mut account: Account,
-        provider: Arc<dyn AccountProvider>,
-        refresh: bool,
-    ) -> (Vec<ModelInfo>, Option<watch::Receiver<Vec<ModelInfo>>>) {
-        let identity = model_identity(&account);
-        let blocked = self.is_at_risk(&account.id) || self.egress_block(&account.id).is_some();
-        let mut reads = self.model_reads.lock().unwrap();
-        let mut previous = Vec::new();
-        if let Some(read) = reads.entries.get(&account.id)
-            && read.identity == identity
-        {
-            previous = read.models.clone();
-            if blocked {
-                return (previous, None);
-            }
-            if read.loading.is_some() || (!refresh && read.at.elapsed() < STATUS_TTL) {
-                return (previous, read.loading.clone());
-            }
-        }
-        if blocked {
-            return (previous, None);
-        }
-        let (tx, rx) = watch::channel(Vec::new());
-        reads.next += 1;
-        let ticket = reads.next;
-        reads.entries.insert(
-            account.id.clone(),
-            ModelRead {
-                identity,
-                ticket,
-                at: Instant::now(),
-                loading: Some(rx.clone()),
-                models: previous.clone(),
-            },
-        );
-        drop(reads);
-
-        account.egress = Some(self.egress_for(&account));
-        let cache = self.model_reads.clone();
-        let bus = self.bus.clone();
-        tokio::spawn(async move {
-            let result =
-                tokio::time::timeout(Duration::from_secs(30), provider.models(&account)).await;
-            let changed = {
-                let mut reads = cache.lock().unwrap();
-                let Some(read) = reads
-                    .entries
-                    .get_mut(&account.id)
-                    .filter(|r| r.ticket == ticket)
-                else {
-                    // Removed account, changed login or plugin reload. Do not publish stale data.
-                    return;
-                };
-                read.loading = None;
-                read.at = Instant::now();
-                let Ok(models) = result else { return };
-                let changed = !read
-                    .models
-                    .iter()
-                    .map(|m| (&m.id, &m.efforts))
-                    .eq(models.iter().map(|m| (&m.id, &m.efforts)));
-                read.models = models.clone();
-                let _ = tx.send(models);
-                changed
-            };
-            if changed {
-                let _ = bus
-                    .publish(EventKind::AccountQuotaUpdated { id: account.id })
-                    .await;
-            }
-        });
-        (previous, Some(rx))
-    }
-
-    pub async fn models(&self, id: &str) -> Result<Vec<ModelInfo>, CoreError> {
-        let account = self.store().get_account(id).await?;
-        let provider = self.provider(&account.provider)?;
-        let (previous, pending) = self.read_models(account.clone(), provider, true);
-        let Some(mut pending) = pending else {
-            return Ok(previous);
-        };
-        if pending.changed().await.is_err() {
-            return Ok(previous);
-        }
-        let models = pending.borrow().clone();
-        for model in &models {
-            self.store()
-                .clear_unavailable_model(&account.provider, &account.id, &model.id)
-                .await?;
-        }
-        Ok(models)
-    }
-
-    /// The model ids the plugin's logins report, each once, in first-seen order.
-    pub async fn offered_models(&self, plugin: &str) -> Vec<String> {
-        let Ok(provider) = self.provider(plugin) else {
-            return Vec::new();
-        };
-        let Ok(accounts) = self.store().list_accounts().await else {
-            return Vec::new();
-        };
-        let mut models = Vec::new();
-        let mut seen = HashSet::new();
-        for account in accounts.into_iter().filter(|a| a.provider == plugin) {
-            let (cached, _) = self.read_models(account, provider.clone(), false);
-            for model in cached {
-                if seen.insert(model.id.clone()) {
-                    models.push(model.id);
-                }
-            }
-        }
-        models
-    }
-
-    /// Model switches validate against the bound login, which may differ from the CLI default.
-    pub(crate) async fn model_efforts_for(
-        &self,
-        agent: &Agent,
-        model: &str,
-    ) -> Option<Vec<String>> {
-        let id = self.account_for(agent).await?;
-        let account = self.store().get_account(&id).await.ok()?;
-        if account.provider != agent.plugin {
-            return None;
-        }
-        let reads = self.model_reads.lock().unwrap();
-        let read = reads
-            .entries
-            .get(&id)
-            .filter(|r| r.identity == model_identity(&account))?;
-        read.models.iter().find(|m| m.id == model)?.efforts.clone()
-    }
-
-    /// Per-model reasoning effort levels reported by `plugin`'s cached account model lists.
-    /// Non-blocking: reads what `offered_models` already cached; first account to report a
-    /// model wins.
-    pub async fn offered_model_efforts(
-        &self,
-        plugin: &str,
-    ) -> std::collections::BTreeMap<String, Vec<String>> {
-        let Ok(accounts) = self.store().list_accounts().await else {
-            return std::collections::BTreeMap::new();
-        };
-        let reads = self.model_reads.lock().unwrap();
-        let mut by_model = std::collections::BTreeMap::new();
-        for account in accounts.into_iter().filter(|a| a.provider == plugin) {
-            let identity = model_identity(&account);
-            let Some(read) = reads
-                .entries
-                .get(&account.id)
-                .filter(|r| r.identity == identity)
-            else {
-                continue;
-            };
-            for model in &read.models {
-                if let Some(levels) = &model.efforts {
-                    by_model
-                        .entry(model.id.clone())
-                        .or_insert_with(|| levels.clone());
-                }
-            }
-        }
-        by_model
-    }
-
     /// Environment for an agent bound to an account through `config.account`, plus any
     /// per-account or per-agent proxy override (`config.proxy`).
     ///
@@ -2068,7 +1910,7 @@ impl Accounts {
 
     /// Follows agents' quota reports and announces changes per account.
     pub fn watch(self: &Arc<Self>) {
-        let mut events = self.bus.subscribe();
+        let mut events = self.bus.reliable();
         let accounts = self.clone();
         tokio::spawn(async move {
             loop {

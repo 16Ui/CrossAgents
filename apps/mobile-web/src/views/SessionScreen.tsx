@@ -1,4 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useGestures } from "../gestures";
+import { read, write, subscribe, version } from "../offline";
+import { cancelUpload, active, enqueue, change, queue, progress } from "../outbox";
+import { sessionCatalog } from "../../../shared/modelCatalog";
+import { useSyncExternalStore, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArchiveRestore,
   ArrowDown,
@@ -59,9 +63,11 @@ import {
 import type { HubTransport } from "../transport";
 import type {
   Agent,
-  AttachmentUpload,
+  LocalUpload,
   HubInfo,
+  HeldSessionRef,
   HumanItem,
+  AccountQuota,
   PluginInfo,
   RemoteNodeInfo,
   ToolCallDetailResponse,
@@ -76,9 +82,18 @@ const OLDER_PAGE_SIZE = 15;
 
 interface PendingAttachment {
   id: string;
-  previewUrl?: string;
   size: number;
-  upload: AttachmentUpload;
+  upload: LocalUpload;
+}
+
+function DraftImage({ upload }: { upload: LocalUpload }) {
+  const [url, setUrl] = useState<string>();
+  useEffect(() => {
+    const src = URL.createObjectURL(upload.blob);
+    setUrl(src);
+    return () => URL.revokeObjectURL(src);
+  }, [upload]);
+  return <img src={url} alt={upload.name} />;
 }
 
 export interface SessionBanner {
@@ -88,6 +103,7 @@ export interface SessionBanner {
 }
 
 export function SessionScreen({
+  accounts,
   agentId,
   agent,
   agents,
@@ -105,9 +121,11 @@ export function SessionScreen({
   onBack,
   onOpenAgent,
   onAgentUpdated,
-  onLoadedTranscript,
+  onStartTranscript,
+  onOlderTranscript,
   onAnsweredQuestion,
 }: {
+  accounts?: AccountQuota[];
   agentId: string;
   agent?: Agent;
   agents: Agent[];
@@ -125,15 +143,23 @@ export function SessionScreen({
   onBack: () => void;
   onOpenAgent: (agentId: string) => void;
   onAgentUpdated?: (agent: Agent) => void;
-  onLoadedTranscript: (t: Transcript) => void;
+  onStartTranscript: () => (t?: Transcript) => void;
+  onOlderTranscript: (t: Transcript, before: string) => void;
   onAnsweredQuestion: (item: HumanItem) => void;
 }) {
-  const [draft, setDraft] = useState("");
-  const [photos, setPhotos] = useState<PendingAttachment[]>([]);
+  const [saved] = useState(() => read<{text: string; refs: HeldSessionRef[]}>("draft:" + agentId));
+  const [draft, setDraft] = useState(saved?.text ?? "");
+  const [photos, setPhotos] = useState(() => read<PendingAttachment[]>("files:" + agentId) ?? []);
+  const [mode, setMode] = useState<"auto" | "now" | "queue">("auto");
+  const [preparing, setPreparing] = useState(false);
+  const picking = useRef(0);
+  useSyncExternalStore(subscribe, version);
+  const pending = queue(agentId);
+  const head = pending[0];
+  const uploadProgress = progress.get(agentId);
   const [loading, setLoading] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [sending, setSending] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState<{ sent: number; total: number } | null>(null);
   const [unarchiving, setUnarchiving] = useState(false);
   const [error, setError] = useState<string>();
   const [errorKind, setErrorKind] = useState<"load" | "send" | "other">("other");
@@ -142,40 +168,57 @@ export function SessionScreen({
     setError(msg);
     setErrorKind(msg ? kind : "other");
   };
-  const [attachmentUrls, setAttachmentUrls] = useState<Record<string, string>>({});
   const [toolDetails, setToolDetails] = useState<Record<string, { output?: string; detail?: ToolDetail }>>({});
   const [loadingTools, setLoadingTools] = useState<Record<string, boolean>>({});
   const [clientWindow, setClientWindow] = useState(INITIAL_TURN_LIMIT);
+  const [zoom, setZoom] = useState(1);
+  const pinch = useRef(0);
   const [zoomUrl, setZoomUrl] = useState<string>();
   const [modelModalOpen, setModelModalOpen] = useState(false);
   const [refPickerOpen, setRefPickerOpen] = useState(false);
   const [manualReload, setManualReload] = useState(0);
+  const [unread, setUnread] = useState(0);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
 
-  const pendingMsgIdRef = useRef<string | null>(null);
-  const inFlightAttsRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const initialScrollDoneRef = useRef(false);
   const isNearBottomRef = useRef(true);
+  const gestures = useGestures(transport && !loading ? () => setManualReload(n => n + 1) : undefined, onBack);
+  const anchor = useRef(read<{id:string; top:number}>("scroll:" + agentId));
+  const requestedTurns = useRef(Math.max(INITIAL_TURN_LIMIT, Math.min(60, transcript?.turns.length ?? 0)));
+  function insertText(text: string, quote: boolean) {
+    const addition = quote ? text.split("\n").map(line => "> " + line).join("\n") + "\n\n" : text;
+    setDraft(value => value ? value + "\n" + addition : addition);
+    textareaRef.current?.focus();
+  }
 
-  const sessionRefs = useSessionRefs((why) => showError(why, "other"));
+  const sessionRefs = useSessionRefs((why) => showError(why, "other"), saved?.refs);
+  useEffect(() => {
+    const value = draft || sessionRefs.held.length ? {text: draft, refs: sessionRefs.held} : undefined;
+    void write({["draft:" + agentId]: value}).then(ok => {
+      if (!ok && value) showError("草稿仅在内存中，关闭应用后将丢失");
+    });
+  }, [agentId, draft, sessionRefs.held]);
+  useEffect(() => {
+    void write({["files:" + agentId]: photos.length ? photos : undefined}).then(ok => {
+      if (!ok && photos.length) showError("附件未能保存到本机");
+    });
+  }, [agentId, photos]);
   const heldRefIds = useMemo(() => new Set(sessionRefs.held.map((r) => r.agentId)), [sessionRefs.held]);
 
   const mention = useSessionAtMention({
     textareaRef,
     setValue: (v) => {
       setDraft(v);
-      pendingMsgIdRef.current = null;
     },
     agents,
     excludeId: agentId,
     heldIds: heldRefIds,
     onPickSession: (picked) => {
       sessionRefs.add(picked);
-      pendingMsgIdRef.current = null;
     },
     onOpenPicker: () => setRefPickerOpen(true),
     nodes,
@@ -199,6 +242,10 @@ export function SessionScreen({
     activeAgent?.status === "running" ||
     activeAgent?.status === "starting";
 
+  // An interrupt is only meaningful for the turn the user was looking at.
+  const runningTurn = transcript?.turns.slice().reverse().find(t => t.started_at && !t.completed_at)?.message_id;
+  useEffect(() => { setMode("auto"); }, [runningTurn, transport]);
+
   // Auto-grow composer textarea
   useEffect(() => {
     const el = textareaRef.current;
@@ -214,28 +261,31 @@ export function SessionScreen({
   }, [agentId]);
 
   useEffect(() => {
-    if (!transport) return;
+    if (!transport) { setLoading(false); return; }
     let cancelled = false;
+    const finish = onStartTranscript();
     setLoading(true);
     transport
       .request(
         "GET",
-        `/v1/agents/${encodeURIComponent(agentId)}/transcript?limit=${INITIAL_TURN_LIMIT}&slim=true`,
+        `/v1/agents/${encodeURIComponent(agentId)}/transcript?limit=${requestedTurns.current}&slim=true&include_active=true`,
       )
       .then((res) => {
         if (cancelled) return;
         if (res.status >= 400) throw new Error(extractErrorMessage(res.status, res.body));
-        onLoadedTranscript(JSON.parse(res.body) as Transcript);
+        finish(JSON.parse(res.body) as Transcript);
         showError(undefined);
       })
       .catch((err) => {
         if (!cancelled) showError(err instanceof Error ? err.message : String(err), "load");
       })
       .finally(() => {
+        finish();
         if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
+      finish();
     };
   }, [agentId, transport, refreshKey, manualReload]);
 
@@ -283,14 +333,7 @@ export function SessionScreen({
       );
       if (res.status >= 400) throw new Error(extractErrorMessage(res.status, res.body));
       const older = JSON.parse(res.body) as Transcript;
-      const seen = new Set(transcript.turns.map((t) => t.message_id));
-      const uniqueOlder = older.turns.filter((t) => !seen.has(t.message_id));
-      onLoadedTranscript({
-        ...transcript,
-        turns: [...uniqueOlder, ...transcript.turns],
-        has_more: older.has_more ?? false,
-        total_turns: older.total_turns ?? transcript.total_turns,
-      });
+      onOlderTranscript(older, oldest.message_id);
       restoreScroll();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -323,44 +366,6 @@ export function SessionScreen({
       });
   }
 
-  // Lazily fetch image attachments referenced in visible turns (deduplicated & cancellation-safe)
-  const imageAttKey = useMemo(() => {
-    const ids: string[] = [];
-    for (const turn of visibleTurns) {
-      for (const att of turn.attachments ?? []) {
-        if (att.mime.startsWith("image/")) ids.push(att.id);
-      }
-    }
-    return ids.join(",");
-  }, [visibleTurns]);
-
-  useEffect(() => {
-    if (!transport || !imageAttKey) return;
-    let cancelled = false;
-    const ids = imageAttKey.split(",").filter(Boolean);
-    for (const attId of ids) {
-      if (attachmentUrls[attId] || inFlightAttsRef.current.has(attId)) continue;
-      inFlightAttsRef.current.add(attId);
-      void transport
-        .request("GET", `/v1/agents/${encodeURIComponent(agentId)}/attachments/${encodeURIComponent(attId)}`)
-        .then((res) => {
-          if (cancelled || res.status >= 400) return;
-          const parsed = JSON.parse(res.body) as { mime: string; data: string };
-          setAttachmentUrls((prev) => ({
-            ...prev,
-            [attId]: `data:${parsed.mime};base64,${parsed.data}`,
-          }));
-        })
-        .catch(() => {})
-        .finally(() => {
-          inFlightAttsRef.current.delete(attId);
-        });
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [agentId, imageAttKey, transport]);
-
   const turnsCount = visibleTurns.length;
   const lastTurn = visibleTurns[turnsCount - 1];
   const lastTurnId = lastTurn?.message_id ?? "";
@@ -382,8 +387,19 @@ export function SessionScreen({
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
     const near = gap < 120;
     isNearBottomRef.current = near;
-    setShowJumpBottom(!near && el.scrollHeight > el.clientHeight + 240);
+    if (near) setUnread(0);
+    setShowJumpBottom(!near);
+    const bounds = el.getBoundingClientRect();
+    const turn = near ? null : Array.from(el.querySelectorAll<HTMLElement>("[data-turn]"))
+      .find(node => node.getBoundingClientRect().bottom > bounds.top);
+    anchor.current = turn ? {id:turn.dataset.turn!, top:turn.getBoundingClientRect().top - bounds.top} : undefined;
   }
+
+  useEffect(() => {
+    const save = () => { void write({["scroll:" + agentId]: anchor.current}); };
+    window.addEventListener("pagehide", save);
+    return () => { window.removeEventListener("pagehide", save); save(); };
+  }, [agentId]);
 
   function scrollToBottom(behavior: ScrollBehavior = "smooth") {
     isNearBottomRef.current = true;
@@ -396,11 +412,27 @@ export function SessionScreen({
     if (!lastTurnId) return;
     if (!initialScrollDoneRef.current) {
       initialScrollDoneRef.current = true;
-      bottomRef.current?.scrollIntoView({ behavior: "auto" });
+      const el = messagesRef.current;
+      const saved = anchor.current;
+      const turn = saved && el?.querySelector<HTMLElement>('[data-turn="' + CSS.escape(saved.id) + '"]');
+      if (turn && saved && el) {
+        isNearBottomRef.current = false;
+        el.scrollTop += turn.getBoundingClientRect().top - el.getBoundingClientRect().top - saved.top;
+        handleMessagesScroll();
+      } else bottomRef.current?.scrollIntoView({behavior:"auto"});
     } else if (isNearBottomRef.current) {
-      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+      bottomRef.current?.scrollIntoView({behavior:"auto"});
     }
   }, [lastTurnId, lastItemLen]);
+
+  const previousTurn = useRef(lastTurnId);
+  useEffect(() => {
+    if (previousTurn.current && !isNearBottomRef.current) {
+      const index = visibleTurns.findIndex(t => t.message_id === previousTurn.current);
+      if (index >= 0) setUnread(n => n + visibleTurns.length - index - 1);
+    }
+    previousTurn.current = lastTurnId;
+  }, [lastTurnId]);
 
   async function onPickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
@@ -411,6 +443,8 @@ export function SessionScreen({
       return;
     }
     const chosen = Array.from(files).slice(0, remaining);
+    const ticket = ++picking.current;
+    setPreparing(true);
     try {
       const next: PendingAttachment[] = [];
       let total = photos.reduce((acc, p) => acc + p.size, 0);
@@ -423,6 +457,7 @@ export function SessionScreen({
           throw new Error(`${f.name} 超过单个文件 ${formatBytes(MOBILE_MAX_FILE_BYTES)} 上限`);
         }
         const prepared = await prepareFileForUpload(f, mime);
+        if (picking.current !== ticket) return;
         total += prepared.size;
         if (total > MOBILE_MAX_TOTAL_BYTES) {
           throw new Error(`附件总大小超过 ${formatBytes(MOBILE_MAX_TOTAL_BYTES)} 上限`);
@@ -430,49 +465,36 @@ export function SessionScreen({
         next.push({ id: crypto.randomUUID(), ...prepared });
       }
       setPhotos((prev) => [...prev, ...next]);
-      pendingMsgIdRef.current = null;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      if (picking.current === ticket) setPreparing(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   }
 
   async function send() {
-    if (!transport || sending || isArchived) return;
+    if (preparing || sending || isArchived) return;
     const text = draft.trim();
     const refInputs = sessionRefs.toInputs();
     if (!text && photos.length === 0 && refInputs.length === 0) return;
 
-    const clientMessageId = pendingMsgIdRef.current ?? crypto.randomUUID();
-    pendingMsgIdRef.current = clientMessageId;
-
     setSending(true);
     showError(undefined);
-    setUploadProgress(photos.length > 0 ? { sent: 0, total: 1 } : null);
     mention.close();
     try {
-      const canSteer = Boolean(transcript?.delivery?.state === "turn" && transcript?.capabilities?.steer);
-      const onlyImages = photos.length > 0 && photos.every((p) => p.upload.mime.startsWith("image/"));
-      const fallbackText = photos.length > 0 ? (onlyImages ? "请查看这张图片。" : "请查看我发送的附件。") : "";
-      const res = await transport.request(
-        "POST",
-        `/v1/agents/${encodeURIComponent(agentId)}/messages`,
-        {
-          text: text || fallbackText,
-          ...(canSteer ? { steer: true } : {}),
-          ...(photos.length ? { attachments: photos.map((p) => p.upload) } : {}),
-          ...(refInputs.length ? { session_refs: refInputs } : {}),
-          client_message_id: clientMessageId,
-        },
-        photos.length > 0
-          ? {
-              onProgress: (sent, total) => setUploadProgress({ sent, total }),
-            }
-          : undefined,
-      );
-      if (res.status >= 400) throw new Error(extractErrorMessage(res.status, res.body));
-      pendingMsgIdRef.current = null;
+      const busy = !!transport && transcript?.delivery?.state === "turn";
+      const steer = busy && transcript?.capabilities?.steer && mode === "auto";
+      const images = photos.every(p => p.upload.mime.startsWith("image/"));
+      await enqueue(agentId, {
+        text: text || (photos.length ? images ? "请查看这张图片。" : "请查看我发送的附件。" : ""),
+        ...(steer ? { steer: true } : {}),
+        ...(busy && mode === "now" ? { now: true } : {}),
+        ...(photos.length ? { attachments: photos.map(p => p.upload) } : {}),
+        ...(refInputs.length ? { session_refs: refInputs } : {}),
+        client_message_id: crypto.randomUUID(),
+      });
+      setMode("auto");
       setDraft("");
       setPhotos([]);
       sessionRefs.clear();
@@ -481,7 +503,6 @@ export function SessionScreen({
       showError(err instanceof Error ? err.message : String(err), "send");
     } finally {
       setSending(false);
-      setUploadProgress(null);
     }
   }
 
@@ -513,13 +534,14 @@ export function SessionScreen({
     }
   }
 
-  async function sendNow(messageId: string) {
+  async function sendNow(messageId: string, withdraw = false) {
     if (!transport) return;
     try {
-      await transport.request(
-        "POST",
-        `/v1/agents/${encodeURIComponent(agentId)}/messages/${encodeURIComponent(messageId)}/send-now`,
+      const response = await transport.request(
+        withdraw ? "DELETE" : "POST",
+        `/v1/agents/${encodeURIComponent(agentId)}/messages/${encodeURIComponent(messageId)}${withdraw ? "" : "/send-now"}`,
       );
+      if (response.status >= 400) throw new Error(extractErrorMessage(response.status, response.body));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -596,7 +618,7 @@ export function SessionScreen({
             <button
               type="button"
               className="status-banner-btn"
-              disabled={sending || !transport}
+              disabled={sending}
               onClick={() => void send()}
             >
               重试发送
@@ -625,7 +647,7 @@ export function SessionScreen({
       )}
 
       <div className="session-messages-wrap">
-        <div className="session-messages" ref={messagesRef} onScroll={handleMessagesScroll}>
+        <div className="session-messages" {...gestures} ref={messagesRef} onScroll={handleMessagesScroll}>
           {loading && !transcript ? (
             <div className="empty-state">
               <p>正在同步最近对话…</p>
@@ -670,7 +692,7 @@ export function SessionScreen({
                 );
 
                 return (
-                  <div key={turn.message_id} className="turn-block">
+                  <div key={turn.message_id} data-turn={turn.message_id} className="turn-block">
                     {hasPersonContent && (
                       <div className="person-turn">
                         <div className="person-turn-col">
@@ -681,24 +703,6 @@ export function SessionScreen({
                           {turn.attachments && turn.attachments.length > 0 && (
                             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end", width: "100%" }}>
                               {turn.attachments.map((att) => {
-                                if (att.mime.startsWith("image/") && attachmentUrls[att.id]) {
-                                  return (
-                                    <img
-                                      key={att.id}
-                                      src={attachmentUrls[att.id]}
-                                      alt={att.name}
-                                      onClick={() => setZoomUrl(attachmentUrls[att.id])}
-                                      style={{
-                                        width: 112,
-                                        height: 112,
-                                        objectFit: "cover",
-                                        borderRadius: 10,
-                                        border: "1px solid var(--border)",
-                                        cursor: "pointer",
-                                      }}
-                                    />
-                                  );
-                                }
                                 const kind = mediaKindOfMime(att.mime) ?? mediaKindOfPath(att.name) ?? "file";
                                 return (
                                   <MobileMediaCard
@@ -725,12 +729,19 @@ export function SessionScreen({
                                 <button
                                   type="button"
                                   className="chip accent tiny"
+                                  disabled={!transport}
                                   onClick={() => void sendNow(turn.message_id)}
                                 >
                                   立即插队
                                 </button>
+                                <button type="button" className="chip tiny" disabled={!transport}
+                                  onClick={() => void sendNow(turn.message_id, true)}>
+                                  撤回
+                                </button>
                               </>
                             )}
+                            {turn.input && !isArchived && <button className="msg-copy-btn" disabled={sending}
+                              onClick={() => insertText(turn.input, false)}>再次编辑</button>}
                             <span>{relativeTime(turn.sent_at)}</span>
                           </div>
                         </div>
@@ -764,7 +775,7 @@ export function SessionScreen({
                             />
                           ))}
                         </div>
-                        {plainReply && turn.completed_at && <CopyReplyRow text={plainReply} />}
+                        {plainReply && turn.completed_at && <CopyReplyRow text={plainReply} quote={isArchived || sending ? undefined : () => insertText(plainReply,true)} />}
                       </div>
                     )}
                   </div>
@@ -805,7 +816,7 @@ export function SessionScreen({
             aria-label="回到底部"
             title="回到底部"
           >
-            <ArrowDown size={15} />
+            <ArrowDown size={15} />{unread > 0 && <span className="new-count">{unread}</span>}
           </button>
         )}
       </div>
@@ -842,25 +853,22 @@ export function SessionScreen({
               refs={sessionRefs.held}
               onRemove={(id) => {
                 sessionRefs.remove(id);
-                pendingMsgIdRef.current = null;
               }}
               onCycleMode={(id) => {
                 sessionRefs.cycleMode(id);
-                pendingMsgIdRef.current = null;
               }}
             />
             {photos.length > 0 && (
               <div className="composer-photos">
                 {photos.map((p) =>
-                  p.previewUrl ? (
+                  p.upload.mime.startsWith("image/") ? (
                     <div key={p.id} className="composer-photo-item">
-                      <img src={p.previewUrl} alt={p.upload.name} />
+                      <DraftImage upload={p.upload} />
                       <button
                         type="button"
                         className="composer-photo-del"
                         onClick={() => {
                           setPhotos((prev) => prev.filter((x) => x.id !== p.id));
-                          pendingMsgIdRef.current = null;
                         }}
                       >
                         <X size={11} />
@@ -878,7 +886,6 @@ export function SessionScreen({
                         className="composer-file-del"
                         onClick={() => {
                           setPhotos((prev) => prev.filter((x) => x.id !== p.id));
-                          pendingMsgIdRef.current = null;
                         }}
                       >
                         <X size={12} />
@@ -889,9 +896,25 @@ export function SessionScreen({
               </div>
             )}
 
-            {sending && uploadProgress && (
+            {preparing && <button className="chip preparing" onClick={() => { picking.current++; setPreparing(false); }}>
+              正在处理附件 · 取消
+            </button>}
+            {head && <div className="outbox-row" role="status">
+              <span>{pending.length} 条 · {active(head) ? "发送中" : head.state === "waiting" && !head.error ? "联网后自动发送" :
+                head.error ?? "上次发送结果未知"} · {head.body.text.slice(0, 36) || "会话引用"}</span>
+              {!active(head) && <>
+                {(head.state !== "waiting" || head.error) && <button className="chip accent" onClick={() =>
+                  void change(head, true).catch(e => showError(String(e)))}>原样重试</button>}
+                <button className="chip" onClick={() => {
+                  if (head.state === "waiting" || confirm("仅移除本地记录，已送达的消息不会撤回。确定移除？"))
+                    void change(head, false).catch(e => showError(String(e)));
+                }}>移除</button>
+              </>}
+            </div>}
+            {uploadProgress && (
               <div className="composer-upload-bar" role="status" aria-live="polite">
                 <div className="composer-upload-head">
+                  {uploadProgress.sent < uploadProgress.total && <button className="chip" onClick={() => cancelUpload(agentId)}>取消上传</button>}
                   <span>
                     {uploadProgress.total > 1 && uploadProgress.sent < uploadProgress.total
                       ? `正在上传附件 ${Math.min(99, Math.round((uploadProgress.sent / uploadProgress.total) * 100))}%（${formatBytes(uploadProgress.sent)} / ${formatBytes(uploadProgress.total)}）`
@@ -924,11 +947,11 @@ export function SessionScreen({
                   ? "继续补充或输入 @ 引用会话…"
                   : `发消息给 ${activeAgent?.name ?? "Agent"}（输入 @ 可引用会话）…`
               }
+              readOnly={sending}
               value={draft}
               onChange={(e) => {
                 const val = e.target.value;
                 setDraft(val);
-                pendingMsgIdRef.current = null;
                 mention.sync(val, e.target.selectionStart ?? val.length);
               }}
               onClick={() => mention.sync()}
@@ -953,7 +976,7 @@ export function SessionScreen({
               <button
                 type="button"
                 className="composer-tool-btn icon-only"
-                disabled={photos.length >= MOBILE_MAX_FILES || sending || !transport}
+                disabled={photos.length >= MOBILE_MAX_FILES || sending || preparing}
                 onClick={() => fileInputRef.current?.click()}
                 title="选择图片、音频、视频、PDF 或文本文件"
                 aria-label="添加文件附件"
@@ -994,6 +1017,13 @@ export function SessionScreen({
                 </button>
               )}
 
+              {transport && transcript?.delivery?.state === "turn" && hasInput &&
+                <select className="chip delivery-mode" aria-label="发送方式" value={mode}
+                  onChange={e => setMode(e.target.value as typeof mode)}>
+                  <option value="auto">{transcript.capabilities?.steer ? "补充" : "排队"}</option>
+                  {transcript.capabilities?.steer && <option value="queue">排队</option>}
+                  <option value="now">中断发送</option>
+                </select>}
               {isRunning && !hasInput ? (
                 <button
                   type="button"
@@ -1007,7 +1037,7 @@ export function SessionScreen({
                 <button
                   type="button"
                   className="composer-send-btn"
-                  disabled={!hasInput || sending || !transport}
+                  disabled={!hasInput || sending || preparing || !!(transport && !transcript && loading)}
                   onClick={() => void send()}
                   title="发送"
                 >
@@ -1021,11 +1051,23 @@ export function SessionScreen({
 
       {zoomUrl && (
         <div
-          className="qr-fullscreen"
-          style={{ justifyContent: "center", alignItems: "center", padding: 16 }}
-          onClick={() => setZoomUrl(undefined)}
+          className="qr-fullscreen image-viewer"
+          onTouchStart={e => {
+            if (e.touches.length === 2) {
+              const [a,b] = Array.from(e.touches);
+              pinch.current = Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)/zoom;
+            }
+          }}
+          onTouchMove={e => {
+            if (e.touches.length === 2 && pinch.current > 0) {
+              const [a,b] = Array.from(e.touches);
+              setZoom(Math.max(1,Math.min(5,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)/pinch.current)));
+            }
+          }}
+          onClick={() => { setZoom(1); setZoomUrl(undefined); }}
         >
-          <img src={zoomUrl} alt="预览" style={{ maxWidth: "100%", maxHeight: "90%", objectFit: "contain" }} />
+          <button aria-label="关闭预览" className="icon-btn"><X /></button>
+          <img src={zoomUrl} alt="预览" style={{width: zoom*100+"%",height:zoom*100+"%"}} />
         </div>
       )}
 
@@ -1040,15 +1082,12 @@ export function SessionScreen({
           avatarUrls={avatarUrls}
           onToggle={(a) => {
             sessionRefs.toggle(a);
-            pendingMsgIdRef.current = null;
           }}
           onCycleMode={(id) => {
             sessionRefs.cycleMode(id);
-            pendingMsgIdRef.current = null;
           }}
           onRemove={(id) => {
             sessionRefs.remove(id);
-            pendingMsgIdRef.current = null;
           }}
           onClose={() => setRefPickerOpen(false)}
         />
@@ -1056,12 +1095,12 @@ export function SessionScreen({
 
       {modelModalOpen && activeAgent && transport && (
         <ModelSwitcherModal
+          accounts={accounts}
           agent={activeAgent}
           transport={transport}
           onClose={() => setModelModalOpen(false)}
           onSaved={(updated) => {
             onAgentUpdated?.(updated);
-            if (transcript) onLoadedTranscript({ ...transcript, agent: updated });
             setModelModalOpen(false);
           }}
         />
@@ -1070,10 +1109,11 @@ export function SessionScreen({
   );
 }
 
-function CopyReplyRow({ text }: { text: string }) {
+function CopyReplyRow({ text,quote }: { text: string; quote?: () => void }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="msg-copy-row">
+      {quote && <button type="button" className="msg-copy-btn" onClick={quote}>引用</button>}
       <button
         type="button"
         className={`msg-copy-btn ${copied ? "copied" : ""}`}
@@ -1297,17 +1337,19 @@ function InlineQuestionBanner({
 }
 
 function ModelSwitcherModal({
+  accounts,
   agent,
   transport,
   onClose,
   onSaved,
 }: {
+  accounts?: AccountQuota[];
   agent: Agent;
   transport: HubTransport;
   onClose: () => void;
   onSaved: (agent: Agent) => void;
 }) {
-  const [plugin, setPlugin] = useState<PluginInfo>();
+  const [catalog, setPlugin] = useState<PluginInfo>();
   const [loadingModels, setLoadingModels] = useState(true);
   const [model, setModel] = useState(agent.model ?? "");
   const [effort, setEffort] = useState(
@@ -1340,7 +1382,9 @@ function ModelSwitcherModal({
     };
   }, [agent.node, agent.plugin, transport]);
 
-  const models = plugin ? (plugin.models.length ? plugin.models : plugin.all_models) : [];
+  const account = typeof agent.config?.account === "string" ? agent.config.account : undefined;
+  const plugin = sessionCatalog(catalog, agent, account, accounts);
+  const models = plugin?.models ?? [];
   const grouped = groupModels(models);
   const efforts = availableEfforts(plugin, model);
 

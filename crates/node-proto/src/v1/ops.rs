@@ -90,6 +90,14 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         driver: Option<String>,
     },
+    /// Probe a content hash (no data) or append a base64 chunk before Prompt/Steer.
+    Attachment {
+        session: String,
+        id: String,
+        size: u64,
+        offset: u64,
+        data: Option<String>,
+    },
     /// An operation unknown to this version.
     #[serde(other)]
     Unknown,
@@ -100,7 +108,8 @@ impl Op {
     /// session's events, so a failed call cannot overtake what the driver already reported.
     pub fn session(&self) -> Option<&str> {
         match self {
-            Self::AdoptedTurn { session }
+            Self::Attachment { session, .. }
+            | Self::AdoptedTurn { session }
             | Self::Prompt { session, .. }
             | Self::Steer { session, .. }
             | Self::Interrupt { session }

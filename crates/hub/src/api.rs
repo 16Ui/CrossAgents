@@ -1,6 +1,9 @@
 //! Local HTTP API (docs/DESIGN.md §11). All business logic lives in the hub; clients only
 //! call these routes.
 
+mod history;
+use history::{tool_call_detail, transcript, turn_diff};
+
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -932,11 +935,12 @@ async fn start_chat(
         state.runtime.archive(&key, false).await?;
     }
     let text = req.text;
-    let attachments = store_uploads(&state, &key, uploads).await?;
-    let (session_refs, session_context) = crate::session_refs::resolve_session_refs(
+    let mut attachments = store_uploads(&state, &key, uploads).await?;
+    let (session_refs, session_context) = crate::session_refs::resolve_for_delivery(
         state.store().as_ref(),
         &state.home,
         &ref_inputs,
+        crate::runtime::is_remote_agent(&agent).then_some((agent.id, &mut attachments)),
     )
     .await?;
     let envelope = Envelope {
@@ -1454,151 +1458,6 @@ async fn agent_settings(
     Ok(Json(agent))
 }
 
-/// Folds every stored event of `agent` up to now.
-async fn fold_agent(state: &AppState, agent: AgentId) -> Result<crate::transcript::Fold, AppError> {
-    let mut fold = crate::transcript::Fold::default();
-    loop {
-        let page = state
-            .store()
-            .agent_events(agent, fold.last_seq, EVENT_PAGE)
-            .await?;
-        if page.is_empty() {
-            break;
-        }
-        page.iter().for_each(|e| fold.push(e));
-    }
-    Ok(fold)
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct TranscriptQuery {
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    before: Option<MessageId>,
-    #[serde(default)]
-    slim: Option<bool>,
-}
-
-/// Rebuilds the agent's conversation from its stored events.
-/// Supports optional progressive pagination (`limit`, `before`) and `slim=true` (omits heavy tool
-/// outputs/diffs so mobile clients open huge sessions in <1s and expand tools lazily).
-async fn transcript(
-    State(state): State<Arc<AppState>>,
-    Path(key): Path<String>,
-    Query(query): Query<TranscriptQuery>,
-) -> ApiResult<Json<Transcript>> {
-    let agent = state.store().get_agent(&AgentKey::parse(&key)).await?;
-    let driver_kind = state.runtime.driver_kind(&agent).await;
-    // Clients follow the global stream from `last_seq`. Read the head first: every event
-    // of this agent up to it is then folded in, and later ones arrive on the stream.
-    let head = state.store().latest_event_seq().await?;
-    let mut fold = fold_agent(&state, agent.id).await?;
-    let slim = query.slim.unwrap_or(false);
-    let paginated = query.limit.is_some() || query.before.is_some() || slim;
-    let (total_turns, has_more) = if paginated {
-        let (total, more) = fold.slice_turns(query.limit, query.before, slim);
-        (Some(total), Some(more))
-    } else {
-        (None, None)
-    };
-    // The conversation's spend includes its recruits': nothing is spent out of sight.
-    // Skip scanning recruits on `slim=true` progressive mobile requests to keep latency minimal.
-    let conversation_cost_usd = if slim {
-        fold.usage.as_ref().and_then(|u| u.cost_usd)
-    } else {
-        let mut costs = vec![fold.usage.as_ref().and_then(|u| u.cost_usd)];
-        for recruit in state.store().list_agents().await? {
-            if recruit.recruiter() == Some(agent.id) {
-                costs.push(
-                    fold_agent(&state, recruit.id)
-                        .await?
-                        .usage
-                        .and_then(|u| u.cost_usd),
-                );
-            }
-        }
-        costs
-            .iter()
-            .any(Option::is_some)
-            .then(|| costs.iter().flatten().sum())
-    };
-    let in_error = agent.status == crossagents_core::AgentStatus::Error;
-    let error = in_error.then_some(fold.last_error).flatten();
-    let exit = in_error.then_some(fold.last_exit).flatten();
-    let capabilities = state.runtime.capabilities(&agent).await;
-    // What the session does with messages, from the hub's inbox: one answer for "busy" and
-    // "next" (docs/tasks/DELIVERY-AUDIT.md §8 P1-4).
-    let delivery = state.runtime.delivery_state(&agent).await;
-    Ok(Json(Transcript {
-        agent,
-        driver: driver_kind,
-        capabilities,
-        delivery,
-        turns: fold.turns,
-        usage: fold.usage,
-        switches: fold.switches,
-        conversation_cost_usd,
-        error,
-        exit,
-        last_seq: head.max(fold.last_seq),
-        total_turns,
-        has_more,
-    }))
-}
-
-/// Full output & structured detail of a single tool call (lazy load for `slim=true` transcripts).
-async fn tool_call_detail(
-    State(state): State<Arc<AppState>>,
-    Path((key, tool_call_id)): Path<(String, String)>,
-) -> ApiResult<Json<ToolCallDetailResponse>> {
-    let agent = state.store().get_agent(&AgentKey::parse(&key)).await?;
-    let mut fold = fold_agent(&state, agent.id).await?;
-    let (output, detail) = fold.take_tool_call(&tool_call_id).ok_or_else(|| {
-        AppError::new(
-            StatusCode::NOT_FOUND,
-            ErrorCode::NotFound,
-            format!("tool call {tool_call_id} not found for {}", agent.name),
-        )
-    })?;
-    Ok(Json(ToolCallDetailResponse {
-        tool_call_id,
-        output,
-        detail,
-    }))
-}
-
-/// What one turn changed, as a unified diff.
-async fn turn_diff(
-    State(state): State<Arc<AppState>>,
-    Path((key, message_id)): Path<(String, String)>,
-) -> ApiResult<Json<TurnDiffResponse>> {
-    let agent = state.store().get_agent(&AgentKey::parse(&key)).await?;
-    let message_id: MessageId = message_id
-        .parse()
-        .map_err(|_| AppError::bad_request(format!("invalid message id: {message_id}")))?;
-    let mut fold = fold_agent(&state, agent.id).await?;
-    let not_found = || {
-        AppError::new(
-            StatusCode::NOT_FOUND,
-            ErrorCode::NotFound,
-            format!("turn {message_id} of {} changed nothing", agent.name),
-        )
-    };
-    let stat = fold
-        .turns
-        .iter()
-        .find(|t| t.message_id == message_id)
-        .and_then(|t| t.diff.clone())
-        .ok_or_else(not_found)?;
-    let diff = fold.diffs.remove(&message_id).ok_or_else(not_found)?;
-    Ok(Json(TurnDiffResponse {
-        message_id,
-        diff,
-        stat,
-    }))
-}
-
 async fn delete_agent(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,
@@ -1610,6 +1469,7 @@ async fn delete_agent(
         tracing::warn!(agent = %agent.name, error = %err, "cannot remove the run checkout");
     }
     state.store().delete_agent(agent.id).await?;
+    state.runtime.forget_agent(agent.id).await;
     if let Err(err) = crate::attachments::remove(&state.home, agent.id) {
         tracing::warn!(agent = %agent.name, error = %err, "cannot remove the agent's attachments");
     }
@@ -2160,11 +2020,12 @@ async fn send_message(
         )
         .with_reason(QueuedReason::Archived));
     }
-    let attachments = store_uploads(&state, &key, uploads).await?;
-    let (session_refs, session_context) = crate::session_refs::resolve_session_refs(
+    let mut attachments = store_uploads(&state, &key, uploads).await?;
+    let (session_refs, session_context) = crate::session_refs::resolve_for_delivery(
         state.store().as_ref(),
         &state.home,
         &ref_inputs,
+        crate::runtime::is_remote_agent(&stored).then_some((stored.id, &mut attachments)),
     )
     .await?;
     let raw_text = req.text;
@@ -2794,13 +2655,14 @@ async fn refresh_plugins(
             {
                 let _ = state_bg
                     .remote_nodes
-                    .record_snapshot(
+                    .merge_snapshot(
                         &node_id,
                         crossagents_api_types::NodeSnapshotUpload {
                             plugins: Some(plugins),
                             observed_at: Some(Utc::now()),
                             ..Default::default()
                         },
+                        plugin_filter.as_deref(),
                     )
                     .await;
                 if let Some(name) = plugin_filter {

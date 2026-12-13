@@ -563,6 +563,7 @@ mod wasm_api {
             path: &str,
             body: Option<String>,
             on_progress: Option<js_sys::Function>,
+            cancelled: Option<js_sys::Function>,
         ) -> Result<String, JsValue> {
             let body_len = body.as_deref().map_or(0, str::len);
             let resp_timeout = Duration::from_secs(response_timeout_secs(path, body_len));
@@ -642,6 +643,12 @@ mod wasm_api {
                     );
                 }
                 while sent < total {
+                    if cancelled.as_ref().is_some_and(|check| {
+                        check.call0(&JsValue::NULL).ok().and_then(|v| v.as_bool()) == Some(true)
+                    }) {
+                        let _ = send.reset(0u32.into());
+                        return Err(js_err("transport", "上传已取消，请检查发送状态"));
+                    }
                     if js_sys::Date::now() - started_ms > MAX_UPLOAD_MS {
                         let pct = sent.saturating_mul(100) / total.max(1);
                         return Err(js_err(

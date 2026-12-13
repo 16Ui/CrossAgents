@@ -959,3 +959,110 @@ async fn a_rejected_registration_does_not_forget_the_last_accepted_epoch() {
     session.shutdown().await;
     second.abort();
 }
+
+/// Hold a real transfer frame in the transport. Cancellation must complete
+/// locally before either the chunk acknowledgement or the interrupt RPC.
+#[tokio::test]
+async fn interrupt_during_upload_never_submits_the_prompt() {
+    use crossagents_node::{Op, ToNode, Transport, TransportError};
+    use sha2::{Digest, Sha256};
+    use tokio::sync::Notify;
+    #[derive(Default)]
+    struct Gate {
+        chunk: Notify,
+        release: Notify,
+        prompts: AtomicUsize,
+    }
+    struct Server(crossagents_node::MemoryNode, Arc<Gate>);
+    struct Tap(Arc<dyn Transport>, Arc<Gate>);
+    #[async_trait]
+    impl TransportServer for Server {
+        async fn accept(&self) -> Option<Arc<dyn Transport>> {
+            Some(Arc::new(Tap(self.0.accept().await?, self.1.clone())))
+        }
+    }
+    #[async_trait]
+    impl Transport for Tap {
+        async fn send_line(&self, line: String) -> Result<(), TransportError> {
+            self.0.send_line(line).await
+        }
+        async fn recv_line(&self) -> Option<String> {
+            let line = self.0.recv_line().await?;
+            match serde_json::from_str::<ToNode>(&line).ok()? {
+                ToNode::Call {
+                    op:
+                        Op::Attachment {
+                            data: Some(_),
+                            offset: 0,
+                            ..
+                        },
+                    ..
+                } => {
+                    self.1.chunk.notify_one();
+                    self.1.release.notified().await;
+                }
+                ToNode::Call {
+                    op: Op::Prompt { .. },
+                    ..
+                } => {
+                    self.1.prompts.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            Some(line)
+        }
+    }
+    let gate = Arc::new(Gate::default());
+    let driver: Arc<dyn Driver> = ScriptedDriver::new("scripted", Duration::ZERO);
+    let source = Arc::new(SingleDriverSource {
+        plugin: "scripted".into(),
+        driver: driver.clone(),
+    });
+    let (hub, node) = memory_pair();
+    let service = tokio::spawn(NodeService::new(source).run(Arc::new(Server(node, gate.clone()))));
+    let remote = Arc::new(RemoteNode::new(Arc::new(hub))).driver(
+        "scripted",
+        None,
+        Arc::new(LocalDriverInfo::new(driver)),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = remote.open(spec(tx, None)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upload.txt");
+    let bytes = vec![42u8; 600000];
+    std::fs::write(&path, &bytes).unwrap();
+    let prompt = crossagents_core::Prompt {
+        text: "never execute".into(),
+        attachments: vec![crossagents_core::Attachment {
+            id: format!("{:x}", Sha256::digest(&bytes)),
+            size: bytes.len() as u64,
+            name: "upload.txt".into(),
+            mime: "text/plain".into(),
+            path,
+        }],
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, interrupt) = tokio::join!(
+            async {
+                let result = session.prompt_with(&prompt).await;
+                gate.release.notify_one();
+                result
+            },
+            async {
+                gate.chunk.notified().await;
+                session.interrupt().await
+            }
+        );
+        interrupt.unwrap();
+        assert_eq!(result.unwrap().stop_reason, StopReason::Cancelled);
+        assert_eq!(gate.prompts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            session.prompt("next").await.unwrap().stop_reason,
+            StopReason::EndTurn
+        );
+        assert_eq!(gate.prompts.load(Ordering::SeqCst), 1);
+    })
+    .await
+    .unwrap();
+    service.abort();
+}

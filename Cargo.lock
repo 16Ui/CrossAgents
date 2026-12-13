@@ -1069,12 +1069,14 @@ name = "crossagents-node"
 version = "0.3.35"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "crossagents-core",
  "crossagents-drivers",
  "crossagents-node-proto",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
@@ -1143,6 +1145,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

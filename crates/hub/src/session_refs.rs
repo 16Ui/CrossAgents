@@ -2,7 +2,7 @@
 //!
 //! Each reference is resolved strictly by `AgentId` (display metadata is only a snapshot).
 //! The hub materialises a concise inline `<referenced_sessions>` block for the model AND a
-//! local read-only Markdown transcript snapshot under `<hub_home>/session-refs/<id>.md`, so
+//! local read-only Markdown transcript snapshot under `<hub_home>/session-refs/<id>-<hash>.md`, so
 //! both MCP-enabled drivers (`session_read`/`session_search`) and non-MCP drivers (such as
 //! `antigravity-native`) can read referenced session data immediately.
 
@@ -63,6 +63,18 @@ pub async fn resolve_session_refs(
     hub_home: &Path,
     inputs: &[SessionRefInput],
 ) -> Result<(Vec<SessionRef>, Option<String>), CoreError> {
+    resolve_for_delivery(store, hub_home, inputs, None).await
+}
+
+pub(crate) async fn resolve_for_delivery(
+    store: &dyn Store,
+    hub_home: &Path,
+    inputs: &[SessionRefInput],
+    mut remote: Option<(
+        crossagents_core::AgentId,
+        &mut Vec<crossagents_core::Attachment>,
+    )>,
+) -> Result<(Vec<SessionRef>, Option<String>), CoreError> {
     if inputs.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -90,7 +102,23 @@ pub async fn resolve_session_refs(
         let mode = RefMode::parse(item.mode.as_deref());
         let project = project_label(&target, &chats_dir);
         let turns = load_turns(store, target.id).await?;
-        let snapshot_path = write_snapshot(hub_home, &target, &turns);
+        let markdown = snapshot_markdown(&target, &turns);
+        let snapshot_path = if let Some((recipient, files)) = remote.as_mut() {
+            // Transfer the pinned bytes, and expose only the localized path to the driver.
+            let file = crate::attachments::store_file(
+                hub_home,
+                *recipient,
+                format!("session-{}.md", target.id),
+                crossagents_core::attachment::SESSION_SNAPSHOT.into(),
+                markdown.as_bytes(),
+            )
+            .map_err(|e| CoreError::Agent(e.0))?;
+            let marker = PathBuf::from(format!("attachment:{}", file.id));
+            files.push(file);
+            Some(marker)
+        } else {
+            write_snapshot(hub_home, &target, &markdown)
+        };
 
         refs.push(SessionRef {
             agent_id: target.id,
@@ -146,7 +174,44 @@ fn project_label(agent: &Agent, chats_dir: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn load_turns(store: &dyn Store, agent_id: crossagents_core::AgentId) -> Result<Vec<TurnBuf>, CoreError> {
+async fn load_turns(
+    store: &dyn Store,
+    agent_id: crossagents_core::AgentId,
+) -> Result<Vec<TurnBuf>, CoreError> {
+    let head = store.latest_event_seq().await?;
+    let page = crate::transcript::Selection::Page {
+        limit: Some(SNAPSHOT_MAX_TURNS),
+        before: None,
+        slim: true,
+    };
+    if let Some((fold, _, _)) = page.read(store, agent_id, head).await? {
+        use crossagents_api_types::TranscriptItem;
+        return Ok(fold
+            .turns
+            .into_iter()
+            .map(|turn| {
+                let mut output = String::new();
+                let mut errors = vec![];
+                for item in turn.items {
+                    match item {
+                        TranscriptItem::Output {
+                            stream: crossagents_core::OutputStream::Text,
+                            text,
+                        } => output.push_str(&text),
+                        TranscriptItem::Error { message } => errors.push(message),
+                        _ => {}
+                    }
+                }
+                TurnBuf {
+                    message_id: turn.message_id,
+                    sent_at: turn.sent_at,
+                    input: turn.input,
+                    output,
+                    errors,
+                }
+            })
+            .collect());
+    }
     let mut turns: Vec<TurnBuf> = Vec::new();
     let mut by_msg: HashMap<MessageId, usize> = HashMap::new();
     let mut active: Option<usize> = None;
@@ -216,12 +281,27 @@ async fn load_turns(store: &dyn Store, agent_id: crossagents_core::AgentId) -> R
     Ok(turns)
 }
 
-fn write_snapshot(hub_home: &Path, agent: &Agent, turns: &[TurnBuf]) -> Option<PathBuf> {
+fn write_snapshot(hub_home: &Path, agent: &Agent, md: &str) -> Option<PathBuf> {
     let dir = hub_home.join("session-refs");
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
-    let path = dir.join(format!("{}.md", agent.id));
+    use sha2::{Digest, Sha256};
+    let path = dir.join(format!(
+        "{}-{:x}.md",
+        agent.id,
+        Sha256::digest(md.as_bytes())
+    ));
+    if !path.exists() {
+        crate::paths::write_atomic(&path, md.as_bytes()).ok()?;
+    }
+    // Older clients bookmarked the latest snapshot. Never put this mutable
+    // convenience path into a queued prompt.
+    let _ = crate::paths::write_atomic(&dir.join(format!("{}.md",agent.id)),md.as_bytes());
+    Some(path)
+}
+
+fn snapshot_markdown(agent: &Agent, turns: &[TurnBuf]) -> String {
     let mut md = format!(
         "# Session Snapshot: {}\n\n- agent_id: `{}`\n- topic: {}\n- project_cwd: `{}`\n- model: {} ({})\n- archived: {}\n- total_turns: {}\n\n",
         agent.name,
@@ -235,7 +315,11 @@ fn write_snapshot(hub_home: &Path, agent: &Agent, turns: &[TurnBuf]) -> Option<P
     );
     let start = turns.len().saturating_sub(SNAPSHOT_MAX_TURNS);
     if start > 0 {
-        md.push_str(&format!("_(showing latest {} of {} turns)_\n\n", turns.len() - start, turns.len()));
+        md.push_str(&format!(
+            "_(showing latest {} of {} turns)_\n\n",
+            turns.len() - start,
+            turns.len()
+        ));
     }
     for (offset, turn) in turns[start..].iter().enumerate() {
         let num = start + offset + 1;
@@ -246,11 +330,7 @@ fn write_snapshot(hub_home: &Path, agent: &Agent, turns: &[TurnBuf]) -> Option<P
         }
         md.push_str(&entry);
     }
-    if std::fs::write(&path, md).is_ok() {
-        Some(path)
-    } else {
-        None
-    }
+    md
 }
 
 fn format_turn_markdown(num: usize, turn: &TurnBuf, max_in: usize, max_out: usize) -> String {
@@ -468,10 +548,25 @@ mod tests {
         let block = block.expect("context block");
         assert!(block.contains("<referenced_sessions>"), "{block}");
         assert!(block.contains(&target_id.to_string()), "{block}");
-        assert!(block.contains("请排查 continuation 测试超时原因"), "{block}");
-        assert!(block.contains("根因是 update_run_policy 缺少 run 锁"), "{block}");
-        let snap = dir.path().join("session-refs").join(format!("{target_id}.md"));
-        assert!(snap.is_file(), "snapshot file should exist at {}", snap.display());
+        assert!(
+            block.contains("请排查 continuation 测试超时原因"),
+            "{block}"
+        );
+        assert!(
+            block.contains("根因是 update_run_policy 缺少 run 锁"),
+            "{block}"
+        );
+        let snap = PathBuf::from(
+            block
+                .lines()
+                .find_map(|l| l.strip_prefix("snapshot_file: "))
+                .unwrap(),
+        );
+        assert!(
+            snap.is_file(),
+            "snapshot file should exist at {}",
+            snap.display()
+        );
         let snap_text = std::fs::read_to_string(&snap).unwrap();
         assert!(snap_text.contains("修复并发锁问题"));
     }

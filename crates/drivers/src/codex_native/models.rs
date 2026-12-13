@@ -159,24 +159,56 @@ pub async fn list_models(
 ) -> Result<Vec<ModelInfo>, CoreError> {
     tokio::time::timeout(Duration::from_secs(8), async {
         let server = AppServer::spawn(env, command, None).await?;
-        let mut models = Vec::new();
-        let mut params = json!({"includeHidden": false, "limit": 100});
-        let mut cursors = HashSet::new();
-        loop {
-            let page = server.request(method::MODEL_LIST, params.clone()).await?;
-            let Some(cursor) = append_page(&mut models, &page)? else {
-                return Ok(models);
-            };
-            if !cursors.insert(cursor.clone()) || cursors.len() > 32 {
-                return Err(CoreError::Agent(
-                    "invalid codex model/list pagination".into(),
-                ));
-            }
-            params["cursor"] = Value::String(cursor);
-        }
+        picker(&server).await.map(|(models, _)| models)
     })
     .await
     .map_err(|_| CoreError::Agent("codex model/list timed out".into()))?
+}
+
+/// Reuse the session's server, profile and cwd. A configured model takes precedence
+/// over the picker default. Omitting the model on turn/start keeps the last override.
+pub(super) async fn default_model(server: &AppServer, cwd: &str) -> Result<String, CoreError> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        if let Ok(config) = server.request("config/read", json!({"cwd": cwd})).await
+            && let Some(model) = nonempty(&config["config"]["model"])
+        {
+            return Ok(model.to_owned());
+        }
+        picker(server)
+            .await?
+            .1
+            .ok_or_else(|| CoreError::Agent("codex did not report a default model".into()))
+    })
+    .await
+    .map_err(|_| CoreError::Agent("codex default model lookup timed out".into()))?
+}
+
+async fn picker(server: &AppServer) -> Result<(Vec<ModelInfo>, Option<String>), CoreError> {
+    let mut models = Vec::new();
+    let mut default = None;
+    let mut params = json!({"includeHidden": false, "limit": 100});
+    let mut cursors = HashSet::new();
+    loop {
+        let page = server.request(method::MODEL_LIST, params.clone()).await?;
+        if default.is_none() {
+            default = page["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|m| m["isDefault"] == true && m["hidden"] != true)
+                .and_then(|m| nonempty(&m["model"]).or_else(|| nonempty(&m["id"])))
+                .map(str::to_owned);
+        }
+        let Some(cursor) = append_page(&mut models, &page)? else {
+            return Ok((models, default));
+        };
+        if !cursors.insert(cursor.clone()) || cursors.len() > 32 {
+            return Err(CoreError::Agent(
+                "invalid codex model/list pagination".into(),
+            ));
+        }
+        params["cursor"] = Value::String(cursor);
+    }
 }
 
 #[cfg(test)]

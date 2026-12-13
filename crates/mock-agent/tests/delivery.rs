@@ -438,3 +438,43 @@ async fn send_now_on_a_started_message_is_a_conflict() {
     assert_eq!(resp.status(), 204, "{}", resp.text().await.unwrap());
     output_with(&mut w, "SECOND PEAR").await;
 }
+
+#[tokio::test]
+async fn parallel_agents_can_send_and_stop_without_crossing_sessions() {
+    let hub = TestHub::start().await;
+    let a = hub.add_agent("Alice", None).await.id.to_string();
+    let b = hub.add_agent("Bruno", None).await.id.to_string();
+    let c = hub.add_agent("Celia", None).await.id.to_string();
+    let mut watcher = hub.watch().await;
+    let (first, second) = tokio::join!(hub.send(&a, "apple [slow]"), hub.send(&b, "berry [slow]"));
+    assert_ne!(message_id(&first), message_id(&second));
+    for id in [&a, &b] {
+        let transcript: Value = hub
+            .get(&format!("/v1/agents/{id}/transcript"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(transcript["turns"].as_array().unwrap().len(), 1);
+    }
+    let stop_a = format!("/v1/agents/{a}/stop");
+    let stop_b = format!("/v1/agents/{b}/stop");
+    let (left, right, other) = tokio::join!(
+        hub.post(&stop_a, json!({})),
+        hub.post(&stop_b, json!({})),
+        hub.send(&c, "cherry")
+    );
+    assert_eq!(left.status(), 204);
+    assert_eq!(right.status(), 204);
+    let expected = message_id(&other);
+    watcher.until("unrelated agent finishes", |e|matches!(e.kind,EventKind::AgentTurnCompleted{message_id,stop_reason:crossagents_core::StopReason::EndTurn,..} if message_id==expected)).await;
+    for id in [&a, &b] {
+        let agent: Value = hub
+            .get(&format!("/v1/agents/{id}"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(agent["status"], "stopped");
+    }
+}

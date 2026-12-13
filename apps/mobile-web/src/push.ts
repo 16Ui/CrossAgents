@@ -1,3 +1,17 @@
+import { read, write } from "./offline";
+export const initialPreferences = {
+  mute_questions: false, mute_approvals: false, completed: false, errors: false,
+  runs: false, quota: false, private: false, start: "", end: "",
+};
+export type Preferences = typeof initialPreferences;
+export const preferences = () => read<Preferences>("push") ?? initialPreferences;
+
+function minutes(time: string) {
+  if (!time) return null;
+  const [h, m] = time.split(":").map(Number);
+  return h * 60 + m;
+}
+
 import type { HubTransport } from "./transport";
 
 export function isIOS(): boolean {
@@ -51,62 +65,27 @@ function arrayBufferToBase64Url(buffer: ArrayBuffer | null): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-export const PWA_BUILD_LABEL = "v16";
+export const PWA_BUILD_LABEL = "v17";
 
-let swReloadWired = false;
-
-export async function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
-  if (!("serviceWorker" in navigator)) return null;
-  try {
-    const hadController = Boolean(navigator.serviceWorker.controller);
-    if (!swReloadWired) {
-      swReloadWired = true;
-      let reloading = false;
-      navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (!hadController || reloading) return;
-        reloading = true;
-        window.location.reload();
-      });
-    }
-    const reg = await navigator.serviceWorker.register("./sw.js", {
-      scope: "./",
-      updateViaCache: "none",
-    });
-    void reg.update().catch(() => {});
-    return reg;
-  } catch {
-    return null;
+let registration: Promise<ServiceWorkerRegistration | null> | undefined;
+export function registerServiceWorker() {
+  if (!("serviceWorker" in navigator)) return Promise.resolve(null);
+  if (!registration) {
+    registration = navigator.serviceWorker.register("./sw.js", {scope:"./",updateViaCache:"none"})
+      .catch(() => { registration = undefined; return null; });
   }
+  return registration;
 }
 
-export async function forceRefreshPwa(): Promise<void> {
+export async function forceRefreshPwa() {
+  const reg = await registerServiceWorker();
+  if (!reg) return "服务工作线程不可用";
   try {
-    if ("caches" in window) {
-      const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
-    }
-    if ("serviceWorker" in navigator) {
-      const reg = await navigator.serviceWorker.getRegistration("./");
-      if (reg) {
-        await reg.update().catch(() => {});
-        // Give a newly discovered SW up to 2.5s to install & skipWaiting before reloading.
-        const installing = reg.installing || reg.waiting;
-        if (installing) {
-          await new Promise<void>((resolve) => {
-            const timer = window.setTimeout(resolve, 2500);
-            const onChange = () => {
-              if (installing.state === "activated" || installing.state === "redundant") {
-                window.clearTimeout(timer);
-                resolve();
-              }
-            };
-            installing.addEventListener("statechange", onChange);
-          });
-        }
-      }
-    }
-  } finally {
-    window.location.reload();
+    await reg.update();
+    if (reg.waiting) window.dispatchEvent(new Event("pwa-ready"));
+    return reg.installing ? "正在下载更新…" : reg.waiting ? "新版已就绪" : "已是最新版";
+  } catch {
+    return "无法检查更新，仍可使用本机已缓存版本";
   }
 }
 
@@ -121,11 +100,12 @@ export async function getCurrentPushEndpoint(): Promise<string | null> {
   }
 }
 
-export async function enableWebPush(transport: HubTransport): Promise<string> {
+export async function enableWebPush(transport: HubTransport, prefs = preferences(), repair = false) {
   const support = getPushSupport();
   if (!support.supported) throw new Error(support.reason);
 
-  const permission = await Notification.requestPermission();
+  if (Boolean(prefs.start) !== Boolean(prefs.end)) throw new Error("请同时设置免打扰起止时间");
+  const permission = Notification.permission === "granted" ? Notification.permission : await Notification.requestPermission();
   if (permission !== "granted") {
     throw new Error("未授予通知权限，请在系统设置中允许 CrossAgents 通知。");
   }
@@ -141,6 +121,10 @@ export async function enableWebPush(transport: HubTransport): Promise<string> {
 
   const reg = await navigator.serviceWorker.ready;
   let sub = await reg.pushManager.getSubscription();
+  if (sub?.options.applicationServerKey && arrayBufferToBase64Url(sub.options.applicationServerKey) !== public_key) {
+    await sub.unsubscribe();
+    sub = null;
+  }
   if (!sub) {
     sub = await reg.pushManager.subscribe({
       userVisibleOnly: true,
@@ -154,10 +138,17 @@ export async function enableWebPush(transport: HubTransport): Promise<string> {
     endpoint: sub.endpoint,
     p256dh,
     auth,
+    preferences: {
+      ...prefs, utc_offset: -new Date().getTimezoneOffset(),
+      quiet_start: minutes(prefs.start), quiet_end: minutes(prefs.end),
+    },
   });
   if (saveRes.status >= 400) {
     throw new Error(`向中心注册推送订阅失败（HTTP ${saveRes.status}）`);
   }
+  const supported = JSON.parse(saveRes.body).preferences_supported;
+  if (repair && !supported) throw new Error("订阅已重新注册，当前中心尚不支持分类与免打扰");
+  if (!await write({push: prefs})) throw new Error("中心已收到订阅，但本机未能保存通知偏好");
   return sub.endpoint;
 }
 
@@ -167,7 +158,7 @@ export async function disableWebPush(transport: HubTransport | null): Promise<vo
   const sub = await reg.pushManager.getSubscription();
   if (!sub) return;
   const endpoint = sub.endpoint;
-  await sub.unsubscribe().catch(() => {});
+  await sub.unsubscribe();
   if (transport) {
     await transport.request("DELETE", "/v1/push/subscriptions", { endpoint }).catch(() => {});
   }

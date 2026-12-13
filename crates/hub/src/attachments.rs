@@ -113,35 +113,43 @@ pub fn store(
             MAX_ATTACHMENTS_TOTAL / (1024 * 1024)
         )));
     }
-    let dir = dir(home, agent);
-    std::fs::create_dir_all(&dir).map_err(|e| Refused(format!("cannot store files: {e}")))?;
     decoded
         .into_iter()
-        .map(|(name, mime, bytes)| {
-            let id = format!("{:x}", Sha256::digest(&bytes));
-            let ext = crossagents_core::attachment::ext_for(&mime, &name);
-            let file_name = format!("{id}.{ext}");
-            // The name is a hash and an alphanumeric extension, so it cannot climb out; the
-            // check is kept anyway, before anything is written (docs/tasks/SELF.md B6).
-            crate::paths::precheck(&dir, &file_name)
-                .map_err(|_| Refused(format!("cannot store {name}: bad file name")))?;
-            let path = dir.join(&file_name);
-            if !path.exists() {
-                std::fs::write(&path, &bytes)
-                    .map_err(|e| Refused(format!("cannot store {name}: {e}")))?;
-            }
-            // A file already there may be a link someone planted that leads out.
-            crate::paths::confine(&dir, &file_name, crate::paths::PathSource::Agent)
-                .map_err(|_| Refused(format!("cannot store {name}: outside the store")))?;
-            Ok(Attachment {
-                id,
-                name,
-                mime,
-                size: bytes.len() as u64,
-                path,
-            })
-        })
+        .map(|(name, mime, bytes)| store_file(home, agent, name, mime, &bytes))
         .collect()
+}
+
+pub(crate) fn store_file(
+    home: &Path,
+    agent: AgentId,
+    name: String,
+    mime: String,
+    bytes: &[u8],
+) -> Result<Attachment, Refused> {
+    let dir = dir(home, agent);
+    std::fs::create_dir_all(&dir).map_err(|e| Refused(format!("cannot store files: {e}")))?;
+    let id = format!("{:x}", Sha256::digest(bytes));
+    let ext = crossagents_core::attachment::ext_for(&mime, &name);
+    let file_name = format!("{id}.{ext}");
+    // The name is a hash and an alphanumeric extension, so it cannot climb out; the
+    // check is kept anyway, before anything is written (docs/tasks/SELF.md B6).
+    crate::paths::precheck(&dir, &file_name)
+        .map_err(|_| Refused(format!("cannot store {name}: bad file name")))?;
+    let path = dir.join(&file_name);
+    if !path.exists() {
+        crate::paths::write_atomic(&path, bytes)
+            .map_err(|e| Refused(format!("cannot store {name}: {e}")))?;
+    }
+    // A file already there may be a link someone planted that leads out.
+    crate::paths::confine(&dir, &file_name, crate::paths::PathSource::Agent)
+        .map_err(|_| Refused(format!("cannot store {name}: outside the store")))?;
+    Ok(Attachment {
+        id,
+        name,
+        mime,
+        size: bytes.len() as u64,
+        path,
+    })
 }
 
 /// Drops everything stored for `agent` (its session is gone); nothing stored is fine.

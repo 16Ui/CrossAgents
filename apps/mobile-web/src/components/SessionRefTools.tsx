@@ -89,8 +89,8 @@ function matchesSessionQuery(
 }
 
 /** Composer hook holding read-only referenced sessions attached to the next message. */
-export function useSessionRefs(onError?: (why: string | undefined) => void) {
-  const [held, setHeld] = useState<HeldSessionRef[]>([]);
+export function useSessionRefs(onError?: (why: string | undefined) => void, initial: HeldSessionRef[] = []) {
+  const [held, setHeld] = useState<HeldSessionRef[]>(initial);
 
   const add = useCallback(
     (agent: Agent) => {

@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Activity, Clipboard, Globe, QrCode, Share, ShieldCheck } from "lucide-react";
 import { BrandMark } from "../brands";
 import { isIOS, isStandalonePwa } from "../push";
 import { decodeInviteLocal, redeemInviteWasm, runRelayDiagnostics, type RelayDiagItem } from "../transport";
 import type { InvitePreview, PairingRecord } from "../types";
-import { QrScannerModal } from "../components/QrScannerModal";
+const QrScannerModal = lazy(async () => ({default: (await import("../components/QrScannerModal")).QrScannerModal}));
 
 function relayHostLabel(url?: string | null): string {
   if (!url) return "";
@@ -322,6 +322,7 @@ export function PairingScreen({ onPaired }: { onPaired: (record: PairingRecord) 
       </div>
 
       {scanning && (
+        <Suspense fallback={<div role="status">正在加载扫码组件…</div>}>
         <QrScannerModal
           onClose={() => setScanning(false)}
           onScanned={(scanned) => {
@@ -331,6 +332,7 @@ export function PairingScreen({ onPaired }: { onPaired: (record: PairingRecord) 
             void pairByCode(scanned);
           }}
         />
+        </Suspense>
       )}
     </div>
   );

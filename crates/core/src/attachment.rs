@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 /// by path instead.
 pub const INLINE_TEXT_LIMIT: u64 = 256 * 1024;
 
+/// Transport-only Markdown. Removed at the execution boundary, never user input.
+pub const SESSION_SNAPSHOT: &str = "application/x-crossagents-session-snapshot";
+
 /// A kind of file, as drivers and clients treat them: images go as image blocks to drivers that
 /// take them, PDFs as document blocks or path references, small text inline in the prompt, and
 /// audio/video/documents by path reference so agents can read or process them with tools.
@@ -117,6 +120,7 @@ pub fn ext_for<'a>(mime: &str, name: &'a str) -> &'a str {
     };
     let bare = mime.split(';').next().unwrap_or(mime).trim();
     match bare {
+        SESSION_SNAPSHOT => "md",
         "image/png" => "png",
         "image/jpeg" => "jpg",
         "image/gif" => "gif",
@@ -382,6 +386,7 @@ mod tests {
         assert_eq!(ext_for("image/webp", "x"), "webp");
         assert_eq!(ext_for("application/pdf", "notes"), "pdf");
         assert_eq!(ext_for("application/json", "x"), "json");
+        assert_eq!(ext_for(SESSION_SNAPSHOT,"snapshot"),"md");
         assert_eq!(ext_for("text/markdown", "notes.md"), "md");
         assert_eq!(ext_for("text/plain", "plain"), "txt");
         assert_eq!(ext_for("text/plain", "notes.txt"), "txt");

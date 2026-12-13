@@ -535,7 +535,7 @@ async fn run_single_turn(
     agent_id: AgentId,
     prompt: String,
 ) -> Result<String, String> {
-    let mut rx = bus.subscribe();
+    let mut rx = bus.reliable();
     let delivery = runtime
         .send(&AgentKey::Id(agent_id), prompt, MessageSource::Human)
         .await

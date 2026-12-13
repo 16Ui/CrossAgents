@@ -208,7 +208,7 @@ export function usePulseSeeds(agents: Agent[]) {
     for (const agent of running) {
       if (asked.has(agent.id)) continue;
       asked.add(agent.id);
-      api.transcript(agent.id).then(
+      api.transcript(agent.id, 1, true).then(
         (t) => {
           const turn = t.turns.findLast((x) => x.started_at && !x.completed_at);
           if (turn?.started_at) noteTurn(agent.id, Date.parse(turn.started_at), turn.items);

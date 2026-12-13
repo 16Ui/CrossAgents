@@ -3045,6 +3045,20 @@ async fn session_refs_record_clean_bubble_and_inject_context() {
         .await
         .unwrap();
 
+    // Seven older turns are available through the snapshot, but the first
+    // output must be outside the summary's six-turn budget.
+    for i in 0..7 {
+        let message_id=MessageId::new();
+        for kind in [
+            EventKind::AgentInput{id:source.id,message_id,text:format!("old {i}"),queued:false,
+                from:Some(MessageSource::Human),reply_to:None,thread:None,reply_excerpt:None,
+                attachments:vec![],session_refs:vec![],notices:vec![],queued_reason:None},
+            EventKind::AgentTurnStarted{id:source.id,message_id},
+            EventKind::AgentOutput{id:source.id,stream:OutputStream::Text,text:format!("hidden-output-{i}")},
+            EventKind::AgentTurnCompleted{id:source.id,message_id,stop_reason:StopReason::EndTurn},
+        ] {t.hub.bus.store().append_event(kind).await.unwrap();}
+    }
+
     // Seed a completed turn in `source`.
     let m1 = MessageId::new();
     let store = t.hub.bus.store();
@@ -3139,6 +3153,11 @@ async fn session_refs_record_clean_bubble_and_inject_context() {
     assert!(prompt_text.contains("<referenced_sessions>"), "{prompt_text}");
     assert!(prompt_text.contains(&source.id.to_string()), "{prompt_text}");
     assert!(prompt_text.contains("PROC_THREAD_ATTRIBUTE_HANDLE_LIST"), "{prompt_text}");
+    assert!(!prompt_text.contains("hidden-output-0"));
+    assert!(!prompt_text.contains("hidden-output-1"));
+    assert!(prompt_text.contains("hidden-output-2"));
+    let path=prompt_text.lines().find_map(|s|s.strip_prefix("snapshot_file: ")).unwrap();
+    assert!(std::fs::read_to_string(path).unwrap().contains("hidden-output-0"));
     assert!(
         t.paths
             .home

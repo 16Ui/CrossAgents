@@ -2,6 +2,7 @@
 // with favorite models hoisted to the top and reasoning effort docked inside the model popup
 // (plus Ctrl+Shift+M / Cmd+Shift+M to open the picker from anywhere in the session).
 
+import { sessionCatalog } from "../../shared/modelCatalog";
 import { useEffect, useState } from "react";
 import type { Agent } from "@bindings/Agent";
 import { api, errorText } from "./api";
@@ -25,7 +26,8 @@ export function ModelEffortPicks({ agent }: { agent: Agent }) {
   const nodeAccounts = (quota.data?.accounts ?? []).filter((a) => accountNodeId(a) === agentNode);
   const account = accountOf(agent);
   const display = (m: string) => modelDisplay(agent.plugin, m, nodeAccounts, account);
-  const info = plugins.data?.find((p) => p.name === agent.plugin);
+  const plugin = plugins.data?.find((p) => p.name === agent.plugin);
+  const info = sessionCatalog(plugin, agent, account, nodeAccounts);
   const models = info?.models ?? [];
   const variantPlugin = usesVariantReasoning(info);
   // A model the CLI reports levels for takes exactly those, which may be none at all; one it

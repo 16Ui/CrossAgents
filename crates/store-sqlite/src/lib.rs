@@ -25,6 +25,8 @@ use sqlx::sqlite::{
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
+mod delivery;
+mod history;
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 pub struct SqliteStore {
@@ -279,6 +281,37 @@ fn claim_from_row(row: &SqliteRow) -> Result<AgentClaim, CoreError> {
         role: enum_from(&get("role")?)?,
         fresh: row.try_get::<bool, _>("fresh").map_err(storage)?,
         since: time_from(&get("since")?)?,
+    })
+}
+
+async fn insert_event(
+    executor: impl sqlx::Executor<'_, Database = Sqlite>,
+    kind: EventKind,
+) -> Result<Event, CoreError> {
+    let id = Uuid::now_v7();
+    let ts = Utc::now();
+    let mut tagged = serde_json::to_value(&kind).map_err(storage)?;
+    let data = tagged
+        .get_mut("data")
+        .map(serde_json::Value::take)
+        .unwrap_or(serde_json::Value::Null);
+    let seq: i64 = sqlx::query_scalar(
+        "INSERT INTO events (id, ts, schema, type, data) VALUES (?, ?, ?, ?, ?) RETURNING seq",
+    )
+    .bind(id.to_string())
+    .bind(ts.to_rfc3339())
+    .bind(i64::from(EVENT_SCHEMA_VERSION))
+    .bind(kind.type_name())
+    .bind(data.to_string())
+    .fetch_one(executor)
+    .await
+    .map_err(storage)?;
+    Ok(Event {
+        seq: seq as u64,
+        id,
+        ts,
+        schema: EVENT_SCHEMA_VERSION,
+        kind,
     })
 }
 
@@ -687,12 +720,28 @@ impl Store for SqliteStore {
     }
 
     async fn update_agent_model(&self, id: AgentId, model: Option<&str>) -> Result<(), CoreError> {
-        let result = sqlx::query("UPDATE agents SET model = ? WHERE id = ?")
-            .bind(model)
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await
-            .map_err(storage)?;
+        self.update_agent_model_settings(id, model, None).await
+    }
+
+    async fn update_agent_model_settings(
+        &self,
+        id: AgentId,
+        model: Option<&str>,
+        config: Option<&serde_json::Value>,
+    ) -> Result<(), CoreError> {
+        let result =
+            sqlx::query("UPDATE agents SET model = ?, config = COALESCE(?, config) WHERE id = ?")
+                .bind(model)
+                .bind(
+                    config
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(storage)?,
+                )
+                .bind(id.to_string())
+                .execute(&self.pool)
+                .await
+                .map_err(storage)?;
         if result.rows_affected() == 0 {
             return Err(not_found(&AgentKey::Id(id)));
         }
@@ -743,31 +792,7 @@ impl Store for SqliteStore {
     }
 
     async fn append_event(&self, kind: EventKind) -> Result<Event, CoreError> {
-        let id = Uuid::now_v7();
-        let ts = Utc::now();
-        let mut tagged = serde_json::to_value(&kind).map_err(storage)?;
-        let data = tagged
-            .get_mut("data")
-            .map(serde_json::Value::take)
-            .unwrap_or(serde_json::Value::Null);
-        let seq: i64 = sqlx::query_scalar(
-            "INSERT INTO events (id, ts, schema, type, data) VALUES (?, ?, ?, ?, ?) RETURNING seq",
-        )
-        .bind(id.to_string())
-        .bind(ts.to_rfc3339())
-        .bind(i64::from(EVENT_SCHEMA_VERSION))
-        .bind(kind.type_name())
-        .bind(data.to_string())
-        .fetch_one(&self.pool)
-        .await
-        .map_err(storage)?;
-        Ok(Event {
-            seq: seq as u64,
-            id,
-            ts,
-            schema: EVENT_SCHEMA_VERSION,
-            kind,
-        })
+        insert_event(&self.pool, kind).await
     }
 
     async fn latest_event_seq(&self) -> Result<u64, CoreError> {
@@ -779,15 +804,17 @@ impl Store for SqliteStore {
     }
 
     async fn events_since(&self, after: u64, limit: u32) -> Result<Vec<Event>, CoreError> {
-        sqlx::query("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?")
-            .bind(after as i64)
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(storage)?
-            .iter()
-            .map(event_from_row)
-            .collect()
+        sqlx::query(
+            "SELECT seq,id,ts,schema,type,data FROM events WHERE seq > ? ORDER BY seq LIMIT ?",
+        )
+        .bind(after as i64)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?
+        .iter()
+        .map(event_from_row)
+        .collect()
     }
 
     async fn insert_reminder(&self, reminder: &Reminder) -> Result<(), CoreError> {
@@ -1819,15 +1846,7 @@ impl Store for SqliteStore {
         after: u64,
         limit: u32,
     ) -> Result<Vec<Event>, CoreError> {
-        // Mirrors `EventKind::agent_id`.
-        sqlx::query(
-            "SELECT * FROM events WHERE seq > ?1 AND (
-                (type LIKE 'agent.%' AND type NOT IN ('agent.created', 'agent.updated') AND json_extract(data, '$.id') = ?2)
-                OR (type IN ('agent.created', 'agent.updated') AND json_extract(data, '$.agent.id') = ?2)
-                OR (type = 'task.status_changed' AND json_extract(data, '$.assignee') = ?2)
-                OR (type = 'notice.recorded' AND json_extract(data, '$.id') = ?2)
-            ) ORDER BY seq LIMIT ?3",
-        )
+        sqlx::query("SELECT seq,id,ts,schema,type,data FROM events WHERE seq > ?1 AND event_agent = ?2 ORDER BY seq LIMIT ?3")
         .bind(after as i64)
         .bind(agent.to_string())
         .bind(i64::from(limit))
@@ -1837,6 +1856,70 @@ impl Store for SqliteStore {
         .iter()
         .map(event_from_row)
         .collect()
+    }
+
+    async fn active_window(&self,agent:AgentId)->Result<usize,CoreError>{
+        let depth=sqlx::query_scalar::<_,i64>("SELECT (SELECT max(ordinal) FROM history_turns WHERE agent=c.agent)-t.ordinal+1 FROM history_cursor c JOIN history_turns t ON c.running=t.seq WHERE c.agent=?").bind(agent.to_string()).fetch_optional(&self.pool).await.map_err(storage)?;
+        Ok(depth.unwrap_or(0) as usize)
+    }
+
+    async fn transcript_window(&self,agent:AgentId,head:u64,limit:usize,before:Option<MessageId>,target:Option<MessageId>,tool:Option<&str>) -> Result<Option<(Vec<crossagents_core::store::TranscriptEntry>,usize,bool)>,CoreError>{
+        self.history_window(agent,head,limit,before,target,tool).await.map(Some)
+    }
+    async fn transcript_index(
+        &self,
+        agent: AgentId,
+        head: u64,
+        tool: Option<&str>,
+    ) -> Result<Option<Vec<crossagents_core::store::TranscriptEntry>>, CoreError> {
+        let rows = match tool {
+            // Otherwise SQLite can favor ORDER BY seq and walk the entire session
+            // twice. Sort just the boundaries and the matching tool's headers.
+            Some(tool) => sqlx::query(
+                "SELECT seq,type,event_ref,NULL AS tool_payload FROM events INDEXED BY events_agent_kind
+                   WHERE event_agent = ?1 AND seq <= ?2 AND type IN ('agent.input','agent.turn_started','agent.turn_completed')
+                 UNION ALL
+                 SELECT seq,type,event_ref,NULL AS tool_payload FROM events INDEXED BY events_agent_kind
+                   WHERE event_agent = ?1 AND seq <= ?2 AND type IN ('agent.tool_call','agent.tool_output','agent.tool_detail') AND event_ref = ?3
+                 ORDER BY seq")
+                .bind(agent.to_string()).bind(head as i64).bind(tool).fetch_all(&self.pool).await,
+            None => sqlx::query("SELECT seq,type,event_ref,tool_payload FROM events
+                                  WHERE event_agent = ? AND seq <= ? ORDER BY seq")
+                .bind(agent.to_string()).bind(head as i64).fetch_all(&self.pool).await,
+        }.map_err(storage)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(crossagents_core::store::TranscriptEntry {
+                    seq: row.try_get::<i64, _>("seq").map_err(storage)? as u64,
+                    kind: row.try_get("type").map_err(storage)?,
+                    reference: row.try_get("event_ref").map_err(storage)?,
+                    has_payload: row
+                        .try_get::<Option<bool>, _>("tool_payload")
+                        .map_err(storage)?
+                        .unwrap_or(false),
+                })
+            })
+            .collect::<Result<Vec<_>, CoreError>>()
+            .map(Some)
+    }
+
+    async fn events_by_seq(&self, seqs: &[u64]) -> Result<Vec<Event>, CoreError> {
+        sqlx::query(
+            "SELECT seq,id,ts,schema,type,data FROM events
+                     WHERE seq IN (SELECT value FROM json_each(?)) ORDER BY seq",
+        )
+        .bind(serde_json::to_string(seqs).map_err(storage)?)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?
+        .iter()
+        .map(event_from_row)
+        .collect()
+    }
+
+    async fn latest_agent_usage(&self, agent: AgentId) -> Result<Option<Event>, CoreError> {
+        sqlx::query("SELECT seq,id,ts,schema,type,data FROM events WHERE event_agent = ? AND type = 'agent.usage' AND event_ref IS NULL ORDER BY seq DESC LIMIT 1")
+            .bind(agent.to_string()).fetch_optional(&self.pool).await.map_err(storage)?.as_ref().map(event_from_row).transpose()
     }
 
     async fn insert_work(&self, work: &crossagents_core::Work) -> Result<(), CoreError> {
@@ -3589,6 +3672,64 @@ mod tests {
             config_of(&store, "new").await,
             serde_json::json!({ "k": 1, "allow_hooks": true }),
             "a database that never ran the migration treats every agent in it as old"
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_indexes_existing_agent_events_and_preserves_cursors() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        MIGRATOR.run_to(22, &pool).await.unwrap();
+        let owner = agent("owner");
+        let id = owner.id;
+        let mut expected = Vec::new();
+        for kind in [
+            EventKind::AgentCreated {
+                agent: owner.clone(),
+            },
+            EventKind::AgentWarning {
+                id: AgentId::new(),
+                message: "other".into(),
+            },
+            EventKind::TaskReviewer {
+                run_id: RunId::new(),
+                id: TaskId::new(),
+                key: "review".into(),
+                reviewer: id,
+            },
+            EventKind::HubStopping,
+            EventKind::NoticeCarried {
+                id,
+                message_id: MessageId::new(),
+                notices: vec![],
+            },
+            EventKind::AgentUpdated { agent: owner },
+            EventKind::AgentWarning {
+                id,
+                message: "here".into(),
+            },
+        ] {
+            let event = insert_event(&pool, kind).await.unwrap();
+            if event.kind.agent_id() == Some(id) {
+                expected.push(event);
+            }
+        }
+        let store = SqliteStore::migrate(pool).await.unwrap();
+        assert_eq!(store.agent_events(id, 0, 20).await.unwrap(), expected);
+        assert_eq!(
+            store.agent_events(id, expected[0].seq, 2).await.unwrap(),
+            expected[1..3]
+        );
+        assert!(store.agent_events(id, 0, 0).await.unwrap().is_empty());
+        let plan = sqlx::query("EXPLAIN QUERY PLAN SELECT seq,id,ts,schema,type,data FROM events WHERE seq > ?1 AND event_agent = ?2 ORDER BY seq LIMIT ?3")
+            .bind(0).bind(id.to_string()).bind(10).fetch_all(store.pool()).await.unwrap();
+        let details: Vec<String> = plan.iter().map(|row| row.get("detail")).collect();
+        assert!(
+            details.iter().any(|line| line.contains("events_agent_seq")),
+            "{details:?}"
         );
     }
 

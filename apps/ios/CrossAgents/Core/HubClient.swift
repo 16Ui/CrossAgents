@@ -130,8 +130,8 @@ final class HubClient: Sendable {
         try await request("/v1/agents", method: "POST", body: req)
     }
 
-    func transcript(agentId: String) async throws -> Transcript {
-        try await request("/v1/agents/\(encodePathSegment(agentId))/transcript")
+    func transcript(agentId: String, limit: Int = 50) async throws -> Transcript {
+        try await request("/v1/agents/\(encodePathSegment(agentId))/transcript?limit=\(limit)&include_active=true")
     }
 
     func sendMessage(agentId: String, req: SendMessageRequest) async throws -> SendMessageResponse {
@@ -221,7 +221,7 @@ final class HubClient: Sendable {
 
     // MARK: - Live SSE Event Stream
 
-    func streamEvents(since: UInt64?) -> AsyncThrowingStream<HubSSEEvent, Error> {
+    func streamEvents(since: UInt64?, onReady: @escaping @MainActor @Sendable () -> Void) -> AsyncThrowingStream<HubSSEEvent, Error> {
         let query = since.map { "since=\($0)" } ?? "live=true"
         let path = "/v1/events?\(query)"
 
@@ -243,6 +243,8 @@ final class HubClient: Sendable {
                         throw HubClientError.http(status: http.statusCode, code: "sse_http", message: "事件流 HTTP \(http.statusCode)")
                     }
 
+                    try Task.checkCancellation()
+                    await onReady()
                     let decoder = JSONDecoder()
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }

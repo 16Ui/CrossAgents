@@ -1,3 +1,7 @@
+import { useSyncExternalStore } from "react";
+import { subscribe, version, read } from "../offline";
+import { queue } from "../outbox";
+import { useGestures } from "../gestures";
 import { useEffect, useMemo, useState } from "react";
 import {
   Bell,
@@ -123,6 +127,9 @@ export function HomeChatsView({
   onOpenNewChat: (preset?: { node?: string; cwd?: string }) => void;
   onEnsureArchivedAvatars: () => void;
 }) {
+  const gestures = useGestures(onRefresh);
+  useSyncExternalStore(subscribe,version);
+  const outbox = queue();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterMode>("active");
   const [collapsed, setCollapsed] = useState<Set<string>>(() => loadCollapsed());
@@ -400,7 +407,7 @@ export function HomeChatsView({
         </button>
       </div>
 
-      <div className="page-scroll">
+      <div className="page-scroll" {...gestures}>
         {openQuestions.length > 0 && (
           <button type="button" className="pending-callout" onClick={onOpenInbox}>
             <Bell size={16} style={{ color: "var(--warn)", flex: "none" }} />
@@ -682,6 +689,10 @@ export function HomeChatsView({
                                         <div className="agent-meta">
                                           <div className="agent-row-top">
                                             <span className="agent-name">{agent.name}</span>
+                                            {outbox.some(e => e.agent === agent.id)
+                                              ? <span className="chip tiny">待发</span>
+                                              : (read("draft:" + agent.id) || read("files:" + agent.id))
+                                                ? <span className="chip tiny">草稿</span> : null}
                                             <span style={{ flex: 1 }} />
                                             {pending > 0 ? (
                                               <span className="chip danger tiny">{pending} 待答</span>

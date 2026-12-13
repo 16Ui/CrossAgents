@@ -755,6 +755,7 @@ mod tests {
     #[tokio::test]
     async fn job_completes_writes_log_and_records_decide_wakeup_notice() {
         let (jobs, store, agent, _dir) = setup().await;
+        let mut events = jobs.bus.subscribe();
         let cmd = if cfg!(windows) {
             "Write-Output 'hello-from-job'; exit 0"
         } else {
@@ -785,6 +786,15 @@ mod tests {
         let log_contents = std::fs::read_to_string(&final_job.log_path).unwrap();
         assert!(log_contents.contains("hello-from-job"));
 
+        // The job status changes before the worker records its notice. Wait for
+        // the actual persistence boundary instead of racing the async wake.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if matches!(events.recv().await.unwrap().kind, EventKind::NoticeRecorded { id, .. } if id == agent.id) {
+                    break;
+                }
+            }
+        }).await.expect("job notice was not recorded");
         let notices = store.list_pending_notices(Some(agent.id)).await.unwrap();
         assert!(
             notices.iter().any(|n| n.topic == format!("job:{}", started.id)

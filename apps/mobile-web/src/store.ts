@@ -1,7 +1,9 @@
+import { read, write, forgetOffline } from "./offline.ts";
+import { activeTurnIndex, rememberRead, findTool, mergeOutput } from "../../shared/transcriptSync.ts";
 import type {
   Agent,
   Attachment,
-  AttachmentUpload,
+  LocalUpload,
   HubEvent,
   HubInfo,
   HumanItem,
@@ -55,7 +57,12 @@ export function savePairing(record: PairingRecord): void {
   localStorage.setItem(PAIRING_KEY, JSON.stringify(record));
 }
 
+export function cacheScope(pairing: PairingRecord | null) {
+  return pairing ? pairing.deviceId + "-" + pairing.pairedAt : undefined;
+}
+
 export function clearPairing(): void {
+  forgetOffline(cacheScope(loadPairing()));
   localStorage.removeItem(PAIRING_KEY);
   localStorage.removeItem(SNAPSHOT_KEY);
   localStorage.removeItem(AVATARS_KEY);
@@ -64,6 +71,8 @@ export function clearPairing(): void {
 }
 
 export function loadSnapshot(): CachedSnapshot | null {
+  const cached = read<CachedSnapshot>("snapshot");
+  if (cached) return cached;
   try {
     const raw = localStorage.getItem(SNAPSHOT_KEY);
     if (!raw) return null;
@@ -74,14 +83,12 @@ export function loadSnapshot(): CachedSnapshot | null {
 }
 
 export function saveSnapshot(snap: CachedSnapshot): void {
-  try {
-    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(snap));
-  } catch {
-    // quota exceeded - ignore
-  }
+  void write({snapshot: snap}).then(ok => { if (ok) localStorage.removeItem(SNAPSHOT_KEY); });
 }
 
 export function loadAvatarCache(): Record<string, string> {
+  const cached = read<Record<string,string>>("avatars");
+  if (cached) return cached;
   try {
     const raw = localStorage.getItem(AVATARS_KEY);
     if (!raw) return {};
@@ -98,16 +105,7 @@ export function saveAvatarCache(avatars: Record<string, string>): void {
   for (const k of keys.slice(-MAX_CACHED_AVATARS)) {
     trimmed[k] = avatars[k];
   }
-  const list = Object.keys(trimmed);
-  while (list.length > 0) {
-    try {
-      localStorage.setItem(AVATARS_KEY, JSON.stringify(trimmed));
-      return;
-    } catch {
-      const drop = list.shift();
-      if (drop) delete trimmed[drop];
-    }
-  }
+  void write({avatars: trimmed}).then(ok => { if (ok) localStorage.removeItem(AVATARS_KEY); });
 }
 
 function compactTranscriptForCache(t: Transcript): Transcript {
@@ -139,6 +137,11 @@ function compactTranscriptForCache(t: Transcript): Transcript {
 }
 
 export function loadTranscriptCache(): Record<string, Transcript> {
+  const order = read<string[]>("recent");
+  if (order) return Object.fromEntries(order.flatMap(id => {
+    const t = read<Transcript>("chat:" + id);
+    return t ? [[id,t]] : [];
+  }));
   try {
     const raw = localStorage.getItem(TRANSCRIPTS_KEY);
     if (!raw) return {};
@@ -150,33 +153,16 @@ export function loadTranscriptCache(): Record<string, Transcript> {
 }
 
 export function saveTranscriptCacheEntry(transcript: Transcript): void {
-  try {
-    let store: StoredTranscriptCache = { order: [], entries: {} };
-    const raw = localStorage.getItem(TRANSCRIPTS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as StoredTranscriptCache;
-      if (parsed?.entries && Array.isArray(parsed.order)) store = parsed;
-    }
-    const id = transcript.agent.id;
-    store.order = [id, ...store.order.filter((x) => x !== id)].slice(0, MAX_CACHED_TRANSCRIPTS);
-    const keep = new Set(store.order);
-    for (const k of Object.keys(store.entries)) {
-      if (!keep.has(k)) delete store.entries[k];
-    }
-    store.entries[id] = compactTranscriptForCache(transcript);
-
-    while (store.order.length > 0) {
-      try {
-        localStorage.setItem(TRANSCRIPTS_KEY, JSON.stringify(store));
-        return;
-      } catch {
-        const drop = store.order.pop();
-        if (drop) delete store.entries[drop];
-      }
-    }
-  } catch {
-    // ignore storage failures
-  }
+  const id = transcript.agent.id;
+  const previous = read<string[]>("recent");
+  const legacy = previous ? {} : loadTranscriptCache();
+  const ids = [id, ...(previous ?? Object.keys(legacy)).filter(k => k !== id)];
+  const recent = ids.slice(0, MAX_CACHED_TRANSCRIPTS);
+  const updates: Record<string, unknown> = {recent};
+  for (const key of ids.slice(MAX_CACHED_TRANSCRIPTS)) updates["chat:" + key] = undefined;
+  for (const key of recent) if (legacy[key]) updates["chat:" + key] = legacy[key];
+  updates["chat:" + id] = compactTranscriptForCache(transcript);
+  void write(updates).then(ok => { if (ok) localStorage.removeItem(TRANSCRIPTS_KEY); });
 }
 
 export function loadCollapsed(): Set<string> {
@@ -231,6 +217,46 @@ export function agentMachineKey(agent: { node?: string | null }): string {
   return !n || n.toLowerCase() === "local" || n === "centre" ? "local" : n;
 }
 
+/** Apply the same metadata changes to the sidebar, the first list response and open chats. */
+export function applyAgentEvent(agents: Agent[], event: HubEvent): Agent[] {
+  const data = event.data ?? {};
+  const agent = data.agent as Agent | undefined;
+  if (event.type === "agent.removed") return agents.filter(a => a.id !== data.id);
+  if ((event.type === "agent.created" || event.type === "agent.updated") && agent) {
+    if (!agents.some(a => a.id === agent.id)) return [agent, ...agents];
+    return agents.map(a => a.id === agent.id ? { ...agent, status: a.status } : a);
+  }
+  return agents.map(a => {
+    if (a.id !== data.id) return a;
+    if (event.type === "agent.status_changed") return { ...a, status: data.to as Agent["status"] };
+    if (event.type === "agent.model_changed") return {
+      ...a,
+      model: (data.model as string | null) ?? null,
+      config: "effort" in data ? { ...a.config, effort: (data.effort as string | null) ?? undefined } : a.config,
+    };
+    return a;
+  });
+}
+
+// Requests for open items and full history can overlap. Overlay only the IDs changed
+// while each request was pending, preserving unrelated rows in the response.
+export type QuestionPatch = HumanItem | { id: string; dismissed: true };
+
+export function mergeQuestions(items: HumanItem[], changes: Iterable<QuestionPatch>) {
+  const rows = new Map(items.map(item => [item.id,item]));
+  const added: string[] = [];
+  for (const change of changes) {
+    const old = rows.get(change.id);
+    if ("dismissed" in change) {
+      if (old) rows.set(change.id, {...old, status:"dismissed"});
+    } else {
+      if (!old) added.unshift(change.id);
+      rows.set(change.id, change);
+    }
+  }
+  return [...added.map(id => rows.get(id)!), ...items.map(item => rows.get(item.id)!)];
+}
+
 export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcript {
   const data = (ev.data ?? {}) as Record<string, unknown>;
   const targetId = data.id as string | undefined;
@@ -238,59 +264,30 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
 
   const next: Transcript = {
     ...current,
-    turns: current.turns.map((t) => ({ ...t, items: [...t.items] })),
+    turns: current.turns.slice(),
     last_seq: Math.max(current.last_seq, ev.seq || 0),
   };
 
-  const activeIndex = () => {
-    for (let i = next.turns.length - 1; i >= 0; i--) {
-      if (next.turns[i].started_at && !next.turns[i].completed_at) return i;
-    }
-    return next.turns.length - 1;
+  const writableItems = (idx: number) => {
+    const prev = next.turns[idx];
+    const items = prev.items.slice();
+    next.turns[idx] = { ...prev, items };
+    return items;
   };
 
-  const findToolCall = (toolCallId: unknown): { turnIdx: number; itemIdx: number } | null => {
-    if (typeof toolCallId !== "string" || !toolCallId) return null;
-    for (let ti = next.turns.length - 1; ti >= 0; ti--) {
-      const items = next.turns[ti].items;
-      for (let ii = items.length - 1; ii >= 0; ii--) {
-        const it = items[ii];
-        if (it.type === "tool_call" && it.tool_call_id === toolCallId) {
-          return { turnIdx: ti, itemIdx: ii };
-        }
-      }
-    }
-    return null;
-  };
+  const activeIndex = () => activeTurnIndex(next.turns);
+
+  const findToolCall = (id: unknown) => findTool(next.turns, id);
 
   switch (ev.type) {
-    case "agent.updated": {
-      const agent = data.agent as Agent | undefined;
-      if (agent && agent.id === next.agent.id) next.agent = agent;
+    case "agent.updated":
+    case "agent.status_changed":
+    case "agent.model_changed":
+      next.agent = applyAgentEvent([current.agent], ev)[0];
       return next;
-    }
-    case "agent.status_changed": {
-      if (typeof data.to === "string") {
-        next.agent = { ...next.agent, status: data.to as Agent["status"] };
-      }
-      return next;
-    }
-    case "agent.delivery_changed": {
+    case "agent.delivery_changed":
       if (data.delivery) next.delivery = data.delivery as Transcript["delivery"];
       return next;
-    }
-    case "agent.model_changed": {
-      const nextConfig =
-        "effort" in data
-          ? { ...(next.agent.config ?? {}), effort: (data.effort as string | null) ?? undefined }
-          : next.agent.config;
-      next.agent = {
-        ...next.agent,
-        model: (data.model as string | null) ?? null,
-        config: nextConfig,
-      };
-      return next;
-    }
     case "agent.input": {
       const messageId = String(data.message_id ?? "");
       if (!messageId) return next;
@@ -307,6 +304,7 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
           queued_reason: data.queued_reason as string | undefined,
         };
       } else {
+        if (next.total_turns !== undefined) next.total_turns++;
         next.turns.push({
           message_id: messageId,
           input: String(data.text ?? ""),
@@ -334,7 +332,7 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
     }
     case "agent.input_withdrawn": {
       const idx = next.turns.findIndex((t) => t.message_id === data.message_id);
-      if (idx >= 0) next.turns[idx] = { ...next.turns[idx], withdrawn: true };
+      if (idx >= 0 && !next.turns[idx].started_at) next.turns[idx] = { ...next.turns[idx], withdrawn: true };
       return next;
     }
     case "agent.turn_started": {
@@ -350,12 +348,10 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
       const stream = (data.stream === "thought" ? "thought" : "text") as "text" | "thought";
       const text = String(data.text ?? "");
       const items = next.turns[idx].items;
-      const last = items[items.length - 1];
-      if (last && last.type === "output" && last.stream === stream) {
-        items[items.length - 1] = { type: "output", stream, text: last.text + text };
-      } else {
-        items.push({ type: "output", stream, text });
-      }
+      next.turns[idx] = {
+        ...next.turns[idx],
+        items: mergeOutput<typeof items[number]>(items, {type:"output", stream, text}),
+      };
       return next;
     }
     case "agent.tool_call": {
@@ -368,7 +364,7 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
         kind: (data.kind as string | null) ?? null,
         status: String(data.status ?? "in_progress"),
       };
-      const items = next.turns[idx].items;
+      const items = writableItems(idx);
       const pos = items.findIndex((x) => x.type === "tool_call" && x.tool_call_id === item.tool_call_id);
       if (pos >= 0) items[pos] = item;
       else items.push(item);
@@ -377,7 +373,7 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
     case "agent.tool_call_updated": {
       const loc = findToolCall(data.tool_call_id);
       if (loc) {
-        const items = next.turns[loc.turnIdx].items;
+        const items = writableItems(loc.turnIdx);
         const cur = items[loc.itemIdx];
         if (cur.type === "tool_call") {
           items[loc.itemIdx] = {
@@ -392,7 +388,7 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
     case "agent.tool_output": {
       const loc = findToolCall(data.tool_call_id);
       if (loc) {
-        const items = next.turns[loc.turnIdx].items;
+        const items = writableItems(loc.turnIdx);
         const cur = items[loc.itemIdx];
         if (cur.type === "tool_call") {
           items[loc.itemIdx] = {
@@ -406,7 +402,7 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
     case "agent.tool_detail": {
       const loc = findToolCall(data.tool_call_id);
       if (loc) {
-        const items = next.turns[loc.turnIdx].items;
+        const items = writableItems(loc.turnIdx);
         const cur = items[loc.itemIdx];
         if (cur.type === "tool_call") {
           items[loc.itemIdx] = { ...cur, detail: data.detail as TranscriptItem extends { detail?: infer D } ? D : never };
@@ -417,7 +413,7 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
     case "agent.permission": {
       const idx = activeIndex();
       if (idx >= 0) {
-        next.turns[idx].items.push({
+        writableItems(idx).push({
           type: "permission",
           kind: String(data.kind ?? ""),
           title: String(data.title ?? "权限"),
@@ -429,13 +425,14 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
     case "agent.steered": {
       const idx = activeIndex();
       if (idx >= 0) {
-        next.turns[idx].items.push({
+        writableItems(idx).push({
           type: "steer",
           message_id: String(data.message_id ?? ""),
           text: String(data.text ?? ""),
           attachments: data.attachments as Attachment[] | undefined,
-          read: false,
+          read: !!next.pending_reads?.includes(String(data.message_id)),
         });
+        next.pending_reads = next.pending_reads?.filter(id => id !== data.message_id);
       }
       return next;
     }
@@ -447,24 +444,25 @@ export function applyTranscriptEvent(current: Transcript, ev: HubEvent): Transcr
           for (let ii = items.length - 1; ii >= 0; ii--) {
             const it = items[ii];
             if (it.type === "steer" && it.message_id === msgId) {
-              items[ii] = { ...it, read: true };
+              writableItems(ti)[ii] = { ...it, read: true };
               return next;
             }
           }
         }
+        next.pending_reads = rememberRead(next.pending_reads, msgId);
       }
       return next;
     }
     case "agent.warning": {
       const idx = activeIndex();
-      if (idx >= 0) next.turns[idx].items.push({ type: "warning", message: String(data.message ?? "") });
+      if (idx >= 0) writableItems(idx).push({ type: "warning", message: String(data.message ?? "") });
       return next;
     }
     case "agent.error": {
       const msg = String(data.message ?? "");
       next.error = msg;
       const idx = activeIndex();
-      if (idx >= 0) next.turns[idx].items.push({ type: "error", message: msg });
+      if (idx >= 0) writableItems(idx).push({ type: "error", message: msg });
       return next;
     }
     case "agent.turn_completed": {
@@ -533,23 +531,15 @@ export function nodeDisplayName(
   return found ? found.name || found.hostname : key;
 }
 
-export async function compressImageForUpload(
-  file: File,
-  maxDimension = 1600,
-): Promise<{ previewUrl: string; upload: AttachmentUpload }> {
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("读取图片失败"));
-    reader.readAsDataURL(file);
-  });
-
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error("解码图片失败"));
-    el.src = dataUrl;
-  });
+async function compressImageForUpload(file: File, maxDimension = 1600): Promise<LocalUpload> {
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  try {
+    img.src = url;
+    await img.decode();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 
   let { width, height } = img;
   if (Math.max(width, height) > maxDimension) {
@@ -565,50 +555,17 @@ export async function compressImageForUpload(
   if (!ctx) throw new Error("浏览器不支持画布压缩");
   ctx.drawImage(img, 0, 0, width, height);
 
-  const jpegUrl = canvas.toDataURL("image/jpeg", 0.82);
-  const comma = jpegUrl.indexOf(",");
-  const base64 = comma >= 0 ? jpegUrl.slice(comma + 1) : jpegUrl;
-  const cleanName = (file.name || "photo").replace(/\.[^.]+$/, "") + ".jpg";
-
-  return {
-    previewUrl: jpegUrl,
-    upload: {
-      name: cleanName,
-      mime: "image/jpeg",
-      data: base64,
-    },
-  };
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(data => data ? resolve(data) : reject(new Error("压缩图片失败")), "image/jpeg", 0.82);
+  });
+  return {name: (file.name || "photo").replace(/\.[^.]+$/, "") + ".jpg", mime: blob.type, blob};
 }
 
-export async function prepareFileForUpload(
-  file: File,
-  mime: string,
-): Promise<{ previewUrl?: string; size: number; upload: AttachmentUpload }> {
-  if (/^image\/(png|jpeg|webp)$/i.test(mime)) {
-    const compressed = await compressImageForUpload(file);
-    return {
-      previewUrl: compressed.previewUrl,
-      size: Math.floor((compressed.upload.data.length * 3) / 4),
-      upload: compressed.upload,
-    };
-  }
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`));
-    reader.readAsDataURL(file);
-  });
-  const comma = dataUrl.indexOf(",");
-  const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-  return {
-    previewUrl: mime.startsWith("image/") ? dataUrl : undefined,
-    size: file.size,
-    upload: {
-      name: file.name || "attachment",
-      mime,
-      data: base64,
-    },
-  };
+export async function prepareFileForUpload(file: File, mime: string) {
+  const upload = /^image\/(png|jpeg|webp)$/i.test(mime)
+    ? await compressImageForUpload(file)
+    : {name: file.name || "attachment", mime, blob: file.slice(0,file.size,mime)};
+  return {size: upload.blob.size, upload};
 }
 
 export function extractErrorMessage(status: number, body: string): string {

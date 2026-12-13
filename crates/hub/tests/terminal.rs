@@ -485,11 +485,17 @@ async fn requests_outside_the_limits_are_refused() {
         json!({ "cwd": home, "cols": 0, "rows": 24 }),
         json!({ "cwd": home, "cols": 80, "rows": 9999 }),
         json!({ "cwd": hub.home.path().join("no-such-dir"), "cols": 80, "rows": 24 }),
-        json!({ "cwd": home, "cols": 80, "rows": 24, "node": "other" }),
     ] {
         let resp = hub.post("/v1/terminals").json(&body).send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
     }
+    // Remote targets are valid. An offline node must fail without opening a local shell.
+    let offline = hub.post("/v1/terminals")
+        .json(&json!({ "cwd": home, "cols": 80, "rows": 24, "node": "other" }))
+        .send().await.unwrap();
+    assert_eq!(offline.status(), StatusCode::BAD_GATEWAY);
+    assert!(offline.text().await.unwrap().contains("other"));
+    assert!(hub.list().await.is_empty());
     let term = hub.create().await;
     let _out = hub.read(&term.id, "win-1").await;
     let big = hub

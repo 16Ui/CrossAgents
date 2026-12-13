@@ -12,7 +12,7 @@ import {
 } from "../brands";
 import {
   disableWebPush,
-  enableWebPush,
+  enableWebPush, preferences,
   forceRefreshPwa,
   getCurrentPushEndpoint,
   getPushSupport,
@@ -57,6 +57,7 @@ function relayHostLabel(url?: string | null): string {
 }
 
 export function StatusView({
+  connectMs,
   pairing,
   connection,
   linkStatus,
@@ -70,6 +71,7 @@ export function StatusView({
   onRefresh,
   onForget,
 }: {
+  connectMs?: number;
   pairing: PairingRecord;
   connection: ConnectionState;
   linkStatus?: LinkStatus;
@@ -84,6 +86,12 @@ export function StatusView({
   onForget: () => void;
 }) {
   const theme = useTheme();
+  const [usage, setUsage] = useState<number>();
+  useEffect(() => {
+    void navigator.storage?.estimate?.().then(e => setUsage(e.usage)).catch(() => {});
+  }, []);
+  const [updateNote, setUpdateNote] = useState("");
+  const [prefs, setPrefs] = useState(preferences);
   const [pushEndpoint, setPushEndpoint] = useState<string | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNote, setPushNote] = useState<string>();
@@ -223,6 +231,17 @@ export function StatusView({
     }
   }
 
+  async function savePreferences() {
+    if (!transport || pushBusy) return;
+    setPushBusy(true);
+    try {
+      setPushEndpoint(await enableWebPush(transport, prefs, true));
+      setPushNote("订阅与通知偏好已同步");
+    } catch (error) {
+      setPushNote(String(error));
+    } finally { setPushBusy(false); }
+  }
+
   async function togglePush() {
     if (!transport || pushBusy) return;
     setPushBusy(true);
@@ -307,8 +326,8 @@ export function StatusView({
           type="button"
           className="secondary-btn"
           style={{ height: 30, padding: "0 10px", fontSize: 12 }}
-          onClick={() => void forceRefreshPwa()}
-          title="清除缓存并强制检查移动前端更新"
+          onClick={() => void forceRefreshPwa().then(setUpdateNote)}
+          title="检查移动前端更新"
         >
           前端更新
         </button>
@@ -318,6 +337,11 @@ export function StatusView({
       </div>
 
       <div className="page-scroll">
+        {updateNote && <div role="status" className="card">{updateNote}</div>}
+        <div style={{fontSize:12, color:"var(--muted)"}}>
+          {connectMs !== undefined && <>上次建立连接 {connectMs} ms · </>}
+          {usage !== undefined && <>本站存储 {(usage/1048576).toFixed(1)} MB</>}
+        </div>
         {/* Personal Profile Card (aligned 1:1 with Desktop Sidebar `.foot-user`) */}
         <div className="card profile-banner-card">
           <div className="profile-avatar-wrap">
@@ -478,7 +502,7 @@ export function StatusView({
             <div>
               <div style={{ fontSize: 14.5, fontWeight: 600 }}>免费 iOS 锁屏提醒</div>
               <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-                锁屏仅提示「有一项待处理」，不泄露命令或仓库隐私
+                通知仅显示事件类型，可进一步隐藏类型
               </div>
             </div>
             <span className={`chip ${pushEndpoint ? "ok" : ""}`}>{pushEndpoint ? "已开启" : "未开启"}</span>
@@ -514,6 +538,26 @@ export function StatusView({
             </div>
           )}
 
+          {pushEndpoint && pushSupport.supported && <details className="push-options">
+            <summary>通知分类与免打扰 · 修复订阅</summary>
+            {pushSupport.permission !== "granted" && <p>系统通知权限未开启，请检查系统设置。</p>}
+            {([
+              ["mute_approvals","审批与预算"],["mute_questions","提问"],["completed","长任务完成（≥ 1 分钟）"],
+              ["errors","会话失败或中断"],["runs","工作组完成或失败"],["quota","账号额度不足"],["private","锁屏隐藏类型"],
+            ] as const).map(([key,label]) => (
+              <label key={key}>{label}
+                <input type="checkbox" checked={key.startsWith("mute_") ? !prefs[key] : prefs[key]}
+                  onChange={() => setPrefs({...prefs, [key]:!prefs[key]})} />
+              </label>
+            ))}
+            <label>免打扰开始<input type="time" value={prefs.start}
+              onChange={e => setPrefs({...prefs,start:e.target.value})}/></label>
+            <label>结束<input type="time" value={prefs.end}
+              onChange={e => setPrefs({...prefs,end:e.target.value})}/></label>
+            <p>按保存时本机时区计算，时间留空则关闭。测试通知不受限制。</p>
+            <button className="secondary-btn" disabled={!transport || pushBusy}
+              onClick={() => void savePreferences()}>保存并重新注册订阅</button>
+          </details>}
           {pushNote && (
             <div style={{ fontSize: 12.5, color: "var(--text-2)", lineHeight: 1.5 }}>{pushNote}</div>
           )}

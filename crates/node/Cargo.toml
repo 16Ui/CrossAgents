@@ -7,6 +7,9 @@ license.workspace = true
 description = "A node that runs agents on one machine, and the hub's remote driver over it."
 
 [dependencies]
+base64.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 async-trait.workspace = true
 crossagents-core.workspace = true
 crossagents-node-proto.workspace = true
@@ -18,7 +21,6 @@ tracing.workspace = true
 [dev-dependencies]
 chrono.workspace = true
 crossagents-drivers.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]

@@ -640,6 +640,10 @@ pub struct Transcript {
     #[serde(default)]
     #[ts(optional)]
     pub exit: Option<AgentExit>,
+    /// Reads published before the corresponding steer, across the snapshot boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_reads: Option<Vec<MessageId>>,
     /// The last event folded in; follow `GET /v1/events?agent=…&since=<last_seq>` from here.
     #[ts(type = "number")]
     pub last_seq: u64,

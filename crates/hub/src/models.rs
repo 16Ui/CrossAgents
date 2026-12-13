@@ -229,6 +229,41 @@ pub async fn available(
     registry.get(plugin).map(|d| d.models()).unwrap_or_default()
 }
 
+/// A scoped view, never the aggregate picker list. The account cache owns its
+/// read ticket and the node registry owns epoch/revision invalidation.
+pub struct ModelCatalog<'a> {
+    pub agent: &'a crossagents_core::Agent,
+    pub login: Option<&'a [crossagents_core::ModelInfo]>,
+    pub pinned: bool,
+}
+
+impl ModelCatalog<'_> {
+    pub fn levels(&self,model:&str,driver:Option<&dyn crossagents_core::Driver>)->Result<Option<Vec<String>>,CoreError>{
+        if model.is_empty() || driver.is_some_and(|d|d.kind().is_acp()) {return Ok(None);}
+        tracing::debug!(provider=%self.agent.plugin,node=?self.agent.node,account=?crate::accounts::account_of(self.agent),%model,scoped=self.login.is_some(),"model capability lookup");
+        match self.login {
+            Some(models)=>account_levels(model,models,self.pinned),
+            None=>Ok(driver.and_then(|d|d.model_efforts(model))),
+        }
+    }
+}
+
+/// An unknown catalog is not a denial. A known login must never inherit another
+/// login's per-model effort list, including when it reports no effort information.
+pub fn account_levels(
+    model: &str,
+    models: &[crossagents_core::ModelInfo],
+    pinned: bool,
+) -> Result<Option<Vec<String>>, CoreError> {
+    match models.iter().find(|m| m.id == model) {
+        Some(m) => Ok(m.efforts.clone()),
+        None if models.is_empty() || pinned => Ok(None),
+        None => Err(CoreError::Unsupported(format!(
+            "model {model:?} is not available for the bound account"
+        ))),
+    }
+}
+
 /// Local and remote pickers use the same precedence. An explicit empty list from a login
 /// suppresses the driver fallback. Never look up models outside the current picker.
 pub async fn efforts_for(
@@ -353,4 +388,19 @@ mod tests {
         assert_eq!(choice.filter("claude", mac), vec!["opus"]);
         assert_eq!(choice.filter("claude", win), vec!["opus", "claude-opus-5"]);
     }
+}
+
+#[test]
+fn login_catalog_controls_model_and_explicit_empty_efforts() {
+    let models = serde_json::from_str::<Vec<crossagents_core::ModelInfo>>(
+        r#"[{"id":"a","efforts":[]},{"id":"b","efforts":["high"]}]"#,
+    )
+    .unwrap();
+    assert_eq!(account_levels("a", &models, false).unwrap(), Some(vec![]));
+    assert_eq!(
+        account_levels("b", &models, false).unwrap(),
+        Some(vec!["high".into()])
+    );
+    assert!(account_levels("other", &models, false).is_err());
+    assert!(account_levels("other", &[], false).unwrap().is_none());
 }

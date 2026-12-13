@@ -189,13 +189,22 @@ async fn shutdown_is_not_reported_as_exit() {
 }
 
 #[tokio::test]
+async fn compact_is_a_private_prompt() {
+    let (session, mut rx) = start(PermissionPolicy::Bypass, None, None).await;
+    session.compact().await.unwrap();
+    assert!(drain_text(&mut rx).0.is_empty());
+    session.prompt("after compact").await.unwrap();
+    assert!(drain_text(&mut rx).0.contains("after compact"));
+    session.shutdown().await;
+}
+
+#[tokio::test]
 async fn optional_operations_are_unsupported() {
     let (session, _rx) = start(PermissionPolicy::Bypass, None, None).await;
     for result in [
         session.suspend().await,
         session.rollback("t", false).await,
         session.set_model(Some("m"), None).await,
-        session.compact().await,
     ] {
         assert!(
             matches!(result, Err(crossagents_core::CoreError::Unsupported(_))),

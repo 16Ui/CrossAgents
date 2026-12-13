@@ -1184,9 +1184,14 @@ impl DriverSession for CodexSession {
     }
 
     async fn set_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
+        self.check_open()?;
+        let model = match model {
+            Some("") => Some(models::default_model(&self.server, &self.settings.cwd).await?),
+            other => other.map(str::to_owned),
+        };
         let mut next = self.next.lock().expect("next lock");
-        if let Some(model) = model {
-            next.0 = Some(model.to_owned()).filter(|m| !m.is_empty());
+        if model.is_some() {
+            next.0 = model;
         }
         if let Some(effort) = effort {
             next.1 = Some(effort.to_owned()).filter(|e| !e.is_empty());

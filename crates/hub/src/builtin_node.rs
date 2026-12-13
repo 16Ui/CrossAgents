@@ -66,7 +66,7 @@ pub fn serve(plugins: PluginRegistry) -> PluginRegistry {
     // node's own calls back to it.
     let service = NodeService::new(Arc::new(RegistrySource(plugins.clone())));
     let serving = Serving(tokio::spawn(service.run(Arc::new(node_end))));
-    let node = Arc::new(RemoteNode::new(Arc::new(link)));
+    let node = Arc::new(RemoteNode::new(Arc::new(link)).with_shared_filesystem());
     plugins.with_wrap(Arc::new(NodeWrap {
         node,
         _serving: serving,

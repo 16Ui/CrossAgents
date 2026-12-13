@@ -84,6 +84,28 @@ async fn codex_native_through_the_hub() {
             .any(|e| matches!(&e.kind, EventKind::AgentUsage { used: 1100, .. }))
     );
 
+    for (model, expected) in [
+        (Some("mock-codex-mini"), "mock-codex-mini"),
+        (None, "mock-codex"),
+    ] {
+        let response = t.post("/v1/agents/cx/model", json!({"model": model})).await;
+        assert!(response.status().is_success());
+        let stored: Value = response.json().await.unwrap();
+        assert_eq!(stored["model"], json!(model));
+        let mut next = t.watch().await;
+        t.send("cx", "[history]").await;
+        next.until("model switch", |event| {
+            matches!(event.kind, EventKind::AgentTurnCompleted { .. })
+        })
+        .await;
+        let output = next.output();
+        assert!(
+            output.contains(&format!("echo(model={expected},")),
+            "{output}"
+        );
+        assert!(output.contains("history=hi"), "{output}");
+    }
+
     // An unknown driver is refused.
     let resp = t
         .post(

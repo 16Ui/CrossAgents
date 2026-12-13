@@ -4,6 +4,7 @@ import type { AgentExit } from "./AgentExit";
 import type { Capabilities } from "./Capabilities";
 import type { DeliveryStatus } from "./DeliveryStatus";
 import type { DriverKind } from "./DriverKind";
+import type { MessageId } from "./MessageId";
 import type { ModelSwitch } from "./ModelSwitch";
 import type { TranscriptTurn } from "./TranscriptTurn";
 import type { TranscriptUsage } from "./TranscriptUsage";
@@ -56,6 +57,10 @@ error?: string,
  * How its process ended, when that is the `error` (its `agent.exited`).
  */
 exit?: AgentExit, 
+/**
+ * Reads published before the corresponding steer, across the snapshot boundary.
+ */
+pending_reads?: Array<MessageId>,
 /**
  * The last event folded in; follow `GET /v1/events?agent=…&since=<last_seq>` from here.
  */

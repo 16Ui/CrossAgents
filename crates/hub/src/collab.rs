@@ -150,8 +150,11 @@ fn with_project_env(
 
 #[async_trait]
 impl SessionSetup for CollabSetup {
-    async fn model_efforts(&self, agent: &Agent, model: &str) -> Option<Vec<String>> {
-        self.accounts.model_efforts_for(agent, model).await
+    async fn account_models(
+        &self,
+        agent: &Agent,
+    ) -> Result<Option<Vec<crossagents_core::ModelInfo>>, CoreError> {
+        self.accounts.models_for_agent(agent).await
     }
 
     async fn environment(&self, agent: &Agent) -> Result<Vec<(String, String)>, CoreError> {

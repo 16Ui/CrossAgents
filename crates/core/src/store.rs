@@ -18,6 +18,24 @@ use crate::model::{Agent, AgentProfile, AgentStatus, Run, Task};
 use crate::note::{Note, NoteScope};
 use crate::notify::{PendingNotice, Reminder, Watch};
 
+/// Private delivery state committed with an input, steer or uncertain write.
+/// Attachments and the delivery result already live in the public event.
+#[derive(Default)]
+pub struct DeliveryRecord {
+    pub client: Option<MessageId>,
+    pub prompt_override: Option<String>,
+    pub first: bool,
+    pub carried_topics: Vec<String>,
+}
+
+/// The routing fields needed to select transcript events without reading their bodies.
+pub struct TranscriptEntry {
+    pub seq: u64,
+    pub kind: String,
+    pub reference: Option<String>,
+    pub has_payload: bool,
+}
+
 /// Look an agent up by id or by its unique name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentKey {
@@ -63,8 +81,49 @@ pub struct SessionSearchHit {
     pub seq: u64,
 }
 
+/// Admission, deduplication and recovery are one storage contract. An event-only
+/// store must refuse these operations instead of acknowledging an untracked write.
 #[async_trait]
-pub trait Store: Send + Sync {
+pub trait DeliveryStore: Send + Sync {
+    async fn append_delivery(
+        &self,
+        _kind: EventKind,
+        _record: DeliveryRecord,
+    ) -> Result<Event, CoreError> {
+        Err(CoreError::Unsupported("atomic delivery persistence".into()))
+    }
+    async fn reserve_steer(
+        &self,
+        _agent: AgentId,
+        _message: MessageId,
+        _client: Option<MessageId>,
+    ) -> Result<(), CoreError> {
+        Err(CoreError::Unsupported("delivery mutation".into()))
+    }
+    async fn release_steer(&self, _message: MessageId) -> Result<(), CoreError> {
+        Err(CoreError::Unsupported("delivery mutation".into()))
+    }
+
+    async fn client_delivery(
+        &self,
+        _agent: AgentId,
+        _client: MessageId,
+    ) -> Result<Option<EventKind>, CoreError> {
+        Err(CoreError::Unsupported("delivery receipt lookup".into()))
+    }
+    async fn waiting_prompt(
+        &self,
+        _message: MessageId,
+    ) -> Result<(Option<String>, i64), CoreError> {
+        Err(CoreError::Unsupported("delivery recovery".into()))
+    }
+    async fn promote_message(&self, _message: MessageId) -> Result<(), CoreError> {
+        Err(CoreError::Unsupported("delivery mutation".into()))
+    }
+}
+
+#[async_trait]
+pub trait Store: DeliveryStore {
     /// Latest failure proving this account cannot use this model.
     async fn unavailable_model(
         &self,
@@ -139,6 +198,20 @@ pub trait Store: Send + Sync {
     async fn update_agent_model(&self, id: AgentId, model: Option<&str>) -> Result<(), CoreError> {
         let _ = (id, model);
         Err(CoreError::Unsupported("updating agent models".into()))
+    }
+
+    /// Commit the model and any associated effort change together.
+    async fn update_agent_model_settings(
+        &self,
+        id: AgentId,
+        model: Option<&str>,
+        config: Option<&serde_json::Value>,
+    ) -> Result<(), CoreError> {
+        self.update_agent_model(id, model).await?;
+        if let Some(config) = config {
+            self.update_agent_config(id, config).await?;
+        }
+        Ok(())
     }
 
     /// Moves the agent to another working directory. A live session has to stop first
@@ -239,6 +312,55 @@ pub trait Store: Send + Sync {
                         return Ok(found);
                     }
                 }
+            }
+        }
+    }
+
+    /// Indexed event headers up to a fixed stream head. A tool lookup only needs
+    /// turn boundaries and that tool's own events. None selects the full-fold fallback.
+    async fn active_window(&self, _agent: AgentId) -> Result<usize, CoreError> {
+        Ok(0)
+    }
+
+    /// A fenced page of headers, full input count and whether earlier turns exist.
+    async fn transcript_window(
+        &self,
+        _agent: AgentId,
+        _head: u64,
+        _limit: usize,
+        _before: Option<MessageId>,
+        _target: Option<MessageId>,
+        _tool: Option<&str>,
+    ) -> Result<Option<(Vec<TranscriptEntry>, usize, bool)>, CoreError> {
+        Ok(None)
+    }
+
+    async fn transcript_index(
+        &self,
+        _agent: AgentId,
+        _head: u64,
+        _tool: Option<&str>,
+    ) -> Result<Option<Vec<TranscriptEntry>>, CoreError> {
+        Ok(None)
+    }
+    async fn events_by_seq(&self, _seqs: &[u64]) -> Result<Vec<Event>, CoreError> {
+        Err(CoreError::Unsupported("event lookup by sequence".into()))
+    }
+    async fn latest_agent_usage(&self, agent: AgentId) -> Result<Option<Event>, CoreError> {
+        let mut after = 0;
+        let mut usage = None;
+        loop {
+            let page = self.agent_events(agent, after, 500).await?;
+            let Some(last) = page.last() else {
+                return Ok(usage);
+            };
+            after = last.seq;
+            if let Some(event) = page
+                .into_iter()
+                .rev()
+                .find(|event| matches!(event.kind, EventKind::AgentUsage { .. }))
+            {
+                usage = Some(event);
             }
         }
     }

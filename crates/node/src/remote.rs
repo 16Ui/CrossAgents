@@ -169,9 +169,7 @@ impl DriverInfo for SnapshotDriverInfo {
             .efforts_by_model
             .get(model)
             .cloned()
-            .or_else(|| {
-                (!self.snapshot.efforts.is_empty()).then(|| self.snapshot.efforts.clone())
-            })
+            .or_else(|| (!self.snapshot.efforts.is_empty()).then(|| self.snapshot.efforts.clone()))
     }
 
     fn installed(&self) -> bool {
@@ -409,6 +407,13 @@ impl HubShared {
                 .remove(&id);
             return Err(offline());
         }
+        struct RemoveCall<'a>(&'a HubShared, String);
+        impl Drop for RemoveCall<'_> {
+            fn drop(&mut self) {
+                self.0.pending.lock().unwrap().remove(&self.1);
+            }
+        }
+        let _pending = RemoveCall(self, id);
         match response.await {
             Ok(WireResult::Ok { reply }) => Ok(reply),
             Ok(WireResult::Err { error }) => Err(error.into()),
@@ -713,6 +718,7 @@ fn dispatch(shared: &Arc<HubShared>, frame: ToHub) {
 /// (docs/tasks/B1-NODE.md §3), so every [`RemoteDriver`] on it shares one of these — with a
 /// connection each they would evict one another and ack for each other's `seq`s.
 pub struct RemoteNode {
+    shared_filesystem: bool,
     shared: Arc<HubShared>,
     actor: tokio::task::JoinHandle<()>,
 }
@@ -744,7 +750,17 @@ impl RemoteNode {
             accepted_epoch: Mutex::new(None),
         });
         let actor = tokio::spawn(run(shared.clone()));
-        Self { shared, actor }
+        Self {
+            shared,
+            actor,
+            shared_filesystem: false,
+        }
+    }
+
+    /// The in-process node shares the hub's paths and needs no file transfer.
+    pub fn with_shared_filesystem(mut self) -> Self {
+        self.shared_filesystem = true;
+        self
     }
 
     /// Whether this node currently has an active accepted control stream.
@@ -896,6 +912,8 @@ fn attach_session(
         attachment_support: info.attachment_support.map(Into::into),
         outlives_hub: info.outlives_hub,
         commands,
+        uploads: Default::default(),
+        cancel: watch::channel(()).0,
         closed: AtomicBool::new(false),
     }
 }
@@ -1036,11 +1054,43 @@ pub struct RemoteSession {
     attachment_support: Option<AttachmentSupport>,
     outlives_hub: bool,
     commands: Arc<Mutex<Option<Vec<AgentCommand>>>>,
+    /// Prompt and steer may reference the same partial upload concurrently.
+    uploads: tokio::sync::Mutex<()>,
+    cancel: watch::Sender<()>,
     /// `shutdown` already told the node; `Drop` must not send it again.
     closed: AtomicBool,
 }
 
 impl RemoteSession {
+    async fn wire_prompt(&self, prompt: &Prompt) -> Result<WirePrompt, CoreError> {
+        let mut wire = WirePrompt::from(prompt);
+        if !self.node.shared_filesystem && !wire.attachments.is_empty() {
+            if self
+                .node
+                .register()
+                .is_some_and(|reg| !reg.contains(crate::CAPABILITY_ATTACHMENTS))
+            {
+                return Err(CoreError::Unsupported(
+                    "remote node lacks attachment transfer; upgrade the node".into(),
+                ));
+            }
+            static TRANSFERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+            let _transfer = self.uploads.lock().await;
+            let _permit = TRANSFERS.acquire().await.unwrap();
+            crate::attachments::upload(
+                &mut wire,
+                |op| async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(60), self.call(op))
+                        .await
+                        .map_err(|_| CoreError::Agent("attachment transfer timed out".into()))?
+                },
+                &self.handle,
+            )
+            .await?;
+        }
+        Ok(wire)
+    }
+
     async fn call(&self, op: Op) -> Result<WireReply, CoreError> {
         self.node.shared.call(op, Some(self.handle.clone())).await
     }
@@ -1080,10 +1130,16 @@ impl DriverSession for RemoteSession {
     }
 
     async fn prompt_with(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
+        let mut cancel = self.cancel.subscribe();
+        let wire = tokio::select! {
+            biased;
+            _=cancel.changed()=>return Ok(TurnOutcome {stop_reason:crossagents_core::StopReason::Cancelled, turn_id:None}),
+            result=self.wire_prompt(prompt)=>result?,
+        };
         let reply = self
             .call(Op::Prompt {
                 session: self.session(),
-                prompt: WirePrompt::from(prompt),
+                prompt: wire,
             })
             .await?;
         match reply {
@@ -1108,16 +1164,23 @@ impl DriverSession for RemoteSession {
         message_id: crossagents_core::MessageId,
         prompt: &Prompt,
     ) -> Result<(), CoreError> {
+        let mut cancel = self.cancel.subscribe();
+        let wire = tokio::select! {
+            biased;
+            _=cancel.changed()=>return Err(CoreError::Agent("steer cancelled during preparation".into())),
+            result=self.wire_prompt(prompt)=>result?,
+        };
         self.call(Op::Steer {
             session: self.session(),
             message_id: message_id.to_string(),
-            prompt: WirePrompt::from(prompt),
+            prompt: wire,
         })
         .await
         .map(|_| ())
     }
 
     async fn interrupt(&self) -> Result<(), CoreError> {
+        self.cancel.send_replace(());
         self.call(Op::Interrupt {
             session: self.session(),
         })

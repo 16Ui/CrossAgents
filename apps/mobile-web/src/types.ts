@@ -79,6 +79,13 @@ export interface Attachment {
   path?: string;
 }
 
+/** IndexedDB holds binary data. Only the Hub JSON request uses base64. */
+export interface LocalUpload {
+  name: string;
+  mime: string;
+  blob: Blob;
+}
+
 export interface AttachmentUpload {
   name: string;
   mime: string;
@@ -187,6 +194,7 @@ export interface Transcript {
   delivery: DeliveryStatus;
   turns: TranscriptTurn[];
   error?: string;
+  pending_reads?: string[];
   last_seq: number;
   total_turns?: number;
   has_more?: boolean;
@@ -255,6 +263,7 @@ export type VendorRegion = "china" | "international";
 export type ReasoningMode = "effort_flag" | "model_variants" | "hybrid";
 
 export interface PluginInfo {
+  models_pinned?: boolean;
   name: string;
   models: string[];
   all_models: string[];
@@ -297,6 +306,8 @@ export interface LimitGroup {
 }
 
 export interface AccountQuota {
+  node?: string | null;
+  models?: { id: string; efforts?: string[] }[];
   account: { id: string; provider: string; label: string };
   status: {
     logged_in: boolean;

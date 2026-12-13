@@ -46,6 +46,8 @@ pub struct EventBus {
     sinks: Vec<Arc<dyn EventSink>>,
     /// Serializes append + broadcast so subscribers always see events in `seq` order.
     publish_lock: Mutex<()>,
+    // Subscription and the broadcast watermark advance under the same short lock.
+    range: Arc<std::sync::Mutex<(u64, u64)>>,
 }
 
 impl EventBus {
@@ -56,6 +58,7 @@ impl EventBus {
             tx,
             sinks: Vec::new(),
             publish_lock: Mutex::new(()),
+            range: Default::default(),
         }
     }
 
@@ -69,10 +72,26 @@ impl EventBus {
     }
 
     pub async fn publish(&self, kind: EventKind) -> Result<Event, CoreError> {
+        self.publish_delivery(kind, None).await
+    }
+
+    pub async fn publish_delivery(
+        &self,
+        kind: EventKind,
+        record: Option<crate::store::DeliveryRecord>,
+    ) -> Result<Event, CoreError> {
         let event = {
             let _guard = self.publish_lock.lock().await;
-            let event = self.store.append_event(kind).await?;
+            let event = match record {
+                Some(record) => self.store.append_delivery(kind, record).await?,
+                None => self.store.append_event(kind).await?,
+            };
             // Having no subscribers is fine.
+            let mut range = self.range.lock().unwrap();
+            if range.0 == 0 {
+                range.0 = event.seq;
+            }
+            range.1 = event.seq;
             let _ = self.tx.send(event.clone());
             event
         };
@@ -82,8 +101,82 @@ impl EventBus {
         Ok(event)
     }
 
+    pub fn reliable(&self) -> ReliableEvents {
+        let range = self.range.lock().unwrap();
+        ReliableEvents {
+            rx: self.subscribe(),
+            store: self.store.clone(),
+            range: self.range.clone(),
+            cursor: range.1,
+            backlog: Default::default(),
+            until: 0,
+        }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.tx.subscribe()
+    }
+}
+
+/// Lossless across broadcast lag for this subscription. Replays bounded SQLite
+/// pages only on overflow. A fresh subscription starts at the current bus head.
+pub struct ReliableEvents {
+    rx: broadcast::Receiver<Event>,
+    store: Arc<dyn Store>,
+    range: Arc<std::sync::Mutex<(u64, u64)>>,
+    cursor: u64,
+    until: u64,
+    backlog: std::collections::VecDeque<Event>,
+}
+impl ReliableEvents {
+    pub async fn recv(&mut self) -> Result<Event, broadcast::error::RecvError> {
+        loop {
+            if let Some(event) = self.backlog.pop_front() {
+                if event.seq > self.cursor {
+                    self.cursor = event.seq;
+                    return Ok(event);
+                }
+                continue;
+            }
+            if self.until > self.cursor {
+                match self.store.events_since(self.cursor, 256).await {
+                    Ok(page) if !page.is_empty() => {
+                        self.backlog
+                            .extend(page.into_iter().take_while(|e| e.seq <= self.until));
+                        if self.backlog.is_empty() {
+                            self.cursor = self.until;
+                        }
+                    }
+                    Ok(_) => self.cursor = self.until,
+                    Err(err) => {
+                        tracing::warn!(%err,"retrying event replay");
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+                continue;
+            }
+            match self.rx.recv().await {
+                Ok(event) if event.seq > self.cursor => {
+                    self.cursor = event.seq;
+                    return Ok(event);
+                }
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    let range = *self.range.lock().unwrap();
+                    if self.cursor == 0 {
+                        self.cursor = range.0.saturating_sub(1);
+                    }
+                    self.until = range.1;
+                    tracing::warn!(
+                        missed,
+                        after = self.cursor,
+                        until = self.until,
+                        "replaying event backlog"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -106,6 +199,8 @@ mod tests {
     struct MemStore {
         events: StdMutex<Vec<Event>>,
     }
+
+    impl crate::DeliveryStore for MemStore {}
 
     #[async_trait]
     impl Store for MemStore {
@@ -189,6 +284,33 @@ mod tests {
         async fn handle(&self, _: &Event) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test]
+    async fn event_only_store_refuses_an_untracked_delivery() {
+        let store = Arc::new(MemStore::default());
+        let bus = EventBus::new(store.clone());
+        assert!(matches!(
+            bus.publish_delivery(EventKind::HubStopping, Some(Default::default()))
+                .await,
+            Err(CoreError::Unsupported(_))
+        ));
+        assert_eq!(store.latest_event_seq().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn lag_catches_up_once_from_subscription_boundary() {
+        let bus = EventBus::new(Arc::new(MemStore::default()));
+        bus.publish(EventKind::HubStopping).await.unwrap();
+        let mut events = bus.reliable();
+        for _ in 0..CHANNEL_CAPACITY + 10 {
+            bus.publish(EventKind::HubStopping).await.unwrap();
+        }
+        for seq in 2..=CHANNEL_CAPACITY as u64 + 11 {
+            assert_eq!(events.recv().await.unwrap().seq, seq);
+        }
+        let tail = bus.publish(EventKind::HubStopping).await.unwrap();
+        assert_eq!(events.recv().await.unwrap(), tail);
     }
 
     #[tokio::test]

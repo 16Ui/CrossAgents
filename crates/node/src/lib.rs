@@ -15,6 +15,7 @@
 //!   [`remote::RemoteSession`].
 
 pub use crossagents_node_proto as protocol;
+mod attachments;
 pub mod remote;
 pub mod service;
 pub mod stdio;

@@ -711,6 +711,8 @@ enum ClientFrame {
     ReqStart { id: u64, m: String, p: String },
     #[serde(rename = "req_c")]
     ReqChunk { id: u64, d: String },
+    #[serde(rename = "req_cancel")]
+    ReqCancel { id: u64 },
     #[serde(rename = "req_e")]
     ReqEnd { id: u64 },
     #[serde(rename = "sse_open")]
@@ -1406,6 +1408,9 @@ fn handle_client_frame(
                 partials.remove(&id);
                 send_err_frame(out_tx, id, "http", "request body exceeds size limit");
             }
+        }
+        ClientFrame::ReqCancel { id } => {
+            partials.remove(&id);
         }
         ClientFrame::ReqEnd { id } => {
             if let Some(entry) = partials.remove(&id) {

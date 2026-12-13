@@ -280,12 +280,14 @@ async fn node_frames(
 async fn node_snapshot(
     State(state): State<Arc<AppState>>,
     Extension(authed): Extension<AuthedNode>,
+    headers:axum::http::HeaderMap,
     Json(upload): Json<NodeSnapshotUpload>,
 ) -> ApiResult<StatusCode> {
-    state
-        .remote_nodes
-        .record_snapshot(&authed.device.id, upload)
-        .await?;
+    if let (Some(epoch),Some(revision))=(headers.get("x-node-epoch").and_then(|v|v.to_str().ok()),headers.get("x-node-revision").and_then(|v|v.to_str().ok()).and_then(|s|s.parse::<u64>().ok())) {
+        state.remote_nodes.versioned_snapshot(&authed.device.id,upload,epoch,revision).await?;
+    }else{
+        state.remote_nodes.record_snapshot(&authed.device.id,upload).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

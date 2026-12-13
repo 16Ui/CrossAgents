@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host",
-    "build": "tsc --noEmit && vite build && node scripts/split-wasm.mjs",
+    "build": "tsc --noEmit && vite build && node scripts/split-wasm.mjs && node scripts/shell.mjs",
+    "test:pwa": "node --test tests/pwa.browser.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview --host"
   },
@@ -20,6 +22,8 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.2",
+    "fake-indexeddb": "^6.2.9",
+    "playwright-core": "^1.66.0",
     "typescript": "~5.9.3",
     "vite": "^8.3.4"
   }

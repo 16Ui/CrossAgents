@@ -67,6 +67,15 @@ pub type SpecRewriter = Arc<dyn Fn(&mut SessionSpec) + Send + Sync>;
 /// on the execution node).
 #[async_trait]
 pub trait SpecPreparer: Send + Sync {
+    async fn validate_model(
+        &self,
+        _agent: &crossagents_core::Agent,
+        _model: &str,
+        _effort: Option<&str>,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
     async fn prepare(&self, spec: &mut SessionSpec) -> Result<(), CoreError>;
 }
 
@@ -82,7 +91,10 @@ impl NodeService {
     pub fn new(source: Arc<dyn DriverSource>) -> Self {
         Self {
             source,
-            register: RegisterInfo::local(),
+            register: RegisterInfo {
+                capabilities: vec![crate::CAPABILITY_ATTACHMENTS.into()],
+                ..RegisterInfo::local()
+            },
             spec_rewriter: None,
             spec_preparer: None,
         }
@@ -112,6 +124,7 @@ impl NodeService {
     pub async fn run(self, server: Arc<dyn TransportServer>) {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            files: Default::default(),
             sessions: Mutex::new(HashMap::new()),
             answers: Mutex::new(HashMap::new()),
             out: out_tx,
@@ -173,8 +186,10 @@ impl NodeService {
 }
 
 struct SessionState {
+    agent: crossagents_core::Agent,
     /// The node's handle for it; a `Return` a dropped-frame warning names uses this.
     handle: String,
+    cancel: tokio::sync::watch::Sender<()>,
     session: Arc<dyn DriverSession>,
     /// The commands last reported to the hub, so only changes ride along.
     commands: Mutex<Option<Vec<AgentCommand>>>,
@@ -204,6 +219,7 @@ impl SessionState {
 }
 
 struct Shared {
+    files: crate::attachments::Cache,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     answers: Mutex<HashMap<String, oneshot::Sender<PermissionDecision>>>,
     out: mpsc::UnboundedSender<Outgoing>,
@@ -439,6 +455,20 @@ type OpResult = Result<
 
 async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) -> OpResult {
     match op {
+        Op::Attachment {
+            session,
+            id,
+            size,
+            offset,
+            data,
+        } => {
+            let state = shared.session(&session)?;
+            let cached = shared
+                .files
+                .receive(&session, &id, size, offset, data)
+                .await?;
+            Ok((WireReply::Attachment { cached }, None, Some(state)))
+        }
         Op::Unknown => Err(CoreError::Unsupported("unknown operation".into())),
         Op::Open {
             plugin,
@@ -448,8 +478,9 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
             let driver = source.driver(&plugin, driver.as_deref())?;
             let handle = shared.new_handle();
             let (spec, events) = prepare_spec(shared, &handle, *spec).await?;
+            let agent = spec.agent.clone();
             let session: Arc<dyn DriverSession> = Arc::from(driver.open(spec).await?);
-            let (info, state) = finish_open(shared, handle, session, events);
+            let (info, state) = finish_open(shared, handle, agent, session, events);
             Ok((WireReply::Session { session: info }, None, Some(state)))
         }
         Op::Resume {
@@ -461,9 +492,10 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
             let driver = source.driver(&plugin, driver.as_deref())?;
             let handle = shared.new_handle();
             let (spec, events) = prepare_spec(shared, &handle, *spec).await?;
+            let agent = spec.agent.clone();
             let session: Arc<dyn DriverSession> =
                 Arc::from(driver.resume(&session_id, spec).await?);
-            let (info, state) = finish_open(shared, handle, session, events);
+            let (info, state) = finish_open(shared, handle, agent, session, events);
             Ok((WireReply::Session { session: info }, None, Some(state)))
         }
         Op::Adopt {
@@ -476,10 +508,11 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
             let driver = source.driver(&plugin, driver.as_deref())?;
             let handle = shared.new_handle();
             let (spec, events) = prepare_spec(shared, &handle, *spec).await?;
+            let agent = spec.agent.clone();
             match driver.adopt(&session_id, turn_running, spec).await? {
                 Some(session) => {
                     let session: Arc<dyn DriverSession> = Arc::from(session);
-                    let (info, state) = finish_open(shared, handle, session, events);
+                    let (info, state) = finish_open(shared, handle, agent, session, events);
                     Ok((WireReply::Session { session: info }, None, Some(state)))
                 }
                 None => Ok((WireReply::NoSession, None, None)),
@@ -502,7 +535,13 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
         }
         Op::Prompt { session, prompt } => {
             let state = shared.session(&session)?;
-            let outcome = state.session.prompt_with(&prompt.into()).await?;
+            let mut cancel = state.cancel.subscribe();
+            let prompt = tokio::select! {
+                biased;
+                _=cancel.changed()=>return Err(CoreError::Agent("cancelled before prompt".into())),
+                result=shared.files.localize(prompt)=>result?,
+            };
+            let outcome = state.session.prompt_with(&prompt).await?;
             let commands = state.changed_commands();
             Ok((
                 WireReply::Turn {
@@ -520,12 +559,15 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
             let state = shared.session(&session)?;
             let message_id = MessageId::from_str(&message_id)
                 .map_err(|err| CoreError::Agent(format!("bad message id {message_id:?}: {err}")))?;
-            state.session.steer(message_id, &prompt.into()).await?;
+            let prompt = shared.files.localize(prompt).await?;
+            state.session.steer(message_id, &prompt).await?;
             Ok((WireReply::Unit, None, Some(state)))
         }
         Op::Interrupt { session } => {
             let state = shared.session(&session)?;
+            state.cancel.send_replace(());
             state.session.interrupt().await?;
+            shared.files.discard(&session).await;
             Ok((WireReply::Unit, None, Some(state)))
         }
         Op::Suspend { session } => {
@@ -543,9 +585,10 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
             let state = shared.session(&session)?;
             let handle = shared.new_handle();
             let (spec, events) = prepare_spec(shared, &handle, *spec).await?;
+            let agent = spec.agent.clone();
             let forked: Arc<dyn DriverSession> =
                 Arc::from(state.session.fork(at_turn.as_deref(), spec).await?);
-            let (info, forked_state) = finish_open(shared, handle, forked, events);
+            let (info, forked_state) = finish_open(shared, handle, agent, forked, events);
             Ok((
                 WireReply::Session { session: info },
                 None,
@@ -567,6 +610,13 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
             effort,
         } => {
             let state = shared.session(&session)?;
+            if let Some(preparer) = &shared.spec_preparer
+                && let Some(target) = model.as_deref().filter(|m| !m.is_empty())
+            {
+                preparer
+                    .validate_model(&state.agent, target, effort.as_deref())
+                    .await?;
+            }
             state
                 .session
                 .set_model(model.as_deref(), effort.as_deref())
@@ -580,7 +630,9 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
         }
         Op::Shutdown { session } => {
             let state = shared.session(&session)?;
+            state.cancel.send_replace(());
             state.session.shutdown().await;
+            shared.files.discard(&session).await;
             shared
                 .sessions
                 .lock()
@@ -638,6 +690,15 @@ async fn prepare_spec(
     }
     if let Some(preparer) = &shared.spec_preparer {
         preparer.prepare(&mut spec).await?;
+        if let Some(model) = spec.agent.model.as_deref().filter(|m| !m.is_empty()) {
+            preparer
+                .validate_model(
+                    &spec.agent,
+                    model,
+                    spec.agent.config.get("effort").and_then(|v| v.as_str()),
+                )
+                .await?;
+        }
     }
     Ok((spec, receiver))
 }
@@ -645,6 +706,7 @@ async fn prepare_spec(
 fn finish_open(
     shared: &Arc<Shared>,
     handle: String,
+    agent: crossagents_core::Agent,
     session: Arc<dyn DriverSession>,
     events: mpsc::UnboundedReceiver<SessionEvent>,
 ) -> (SessionInfo, Arc<SessionState>) {
@@ -660,6 +722,8 @@ fn finish_open(
     };
     let (ordered, returns) = mpsc::unbounded_channel();
     let state = Arc::new(SessionState {
+        cancel: Default::default(),
+        agent,
         handle: handle.clone(),
         session,
         commands: Mutex::new(
@@ -873,6 +937,7 @@ mod tests {
     async fn an_unanswered_ask_falls_back_to_the_policy_and_warns() {
         let (out, mut frames) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            files: Default::default(),
             sessions: Mutex::new(HashMap::new()),
             answers: Mutex::new(HashMap::new()),
             out,

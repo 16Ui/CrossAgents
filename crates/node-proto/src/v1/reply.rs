@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum WireReply {
+    Attachment { cached: bool },
     /// Nothing to report (`interrupt`, `shutdown`, `probe_cli`, ...).
     Unit,
     /// A session was opened, resumed, adopted or forked.

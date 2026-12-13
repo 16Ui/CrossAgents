@@ -45,3 +45,15 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
+
+  CrossAgentsTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: CrossAgentsTests
+    dependencies:
+      - target: CrossAgents
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.crossagents.ios.tests

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useGestures } from "../gestures";
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, RefreshCw } from "lucide-react";
 import { AgentAvatar, OsIcon } from "../brands";
 import { MarkdownView } from "../components/MarkdownView";
@@ -38,9 +39,21 @@ export function InboxView({
   onRefresh: () => void;
   onUpdatedQuestion: (item: HumanItem) => void;
 }) {
+  const gestures = useGestures(onRefresh);
   const [tab, setTab] = useState<"open" | "done">("open");
   const openItems = questions.filter((q) => q.status === "open");
   const doneItems = questions.filter((q) => q.status !== "open");
+  const target = questions.find(q => q.id === highlightId);
+  const jumped = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!target || jumped.current === target.id) return;
+    setTab(target.status === "open" ? "open" : "done");
+    const frame = requestAnimationFrame(() => {
+      document.getElementById("question-" + target.id)?.scrollIntoView({block:"center"});
+      jumped.current = target.id;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [target]);
   const visible = tab === "open" ? openItems : doneItems;
 
   return (
@@ -57,7 +70,7 @@ export function InboxView({
         </button>
       </div>
 
-      <div className="page-scroll">
+      <div className="page-scroll" {...gestures}>
         <div className="segmented" style={{ marginBottom: 12 }}>
           <button type="button" className={tab === "open" ? "active" : ""} onClick={() => setTab("open")}>
             待处理 ({openItems.length})
@@ -182,6 +195,7 @@ function QuestionCard({
 
   return (
     <div
+      id={"question-" + item.id}
       className="card"
       style={{
         display: "flex",

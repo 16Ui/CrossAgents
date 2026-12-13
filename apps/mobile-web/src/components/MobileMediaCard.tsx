@@ -2,7 +2,7 @@
 // Audio auto-loads when small so TTS replies play on first tap; videos tap-to-load with chunk
 // progress to respect mobile data; PDFs open natively in a new tab or download cleanly.
 
-import { useCallback, useEffect, useState } from "react";
+import { useRef, useCallback, useEffect, useState } from "react";
 import { Check, Copy, Download, ExternalLink, Eye, File as FileIcon, FileAudio, FileText, FileVideo, Loader2, Play } from "lucide-react";
 import {
   formatBytes,
@@ -96,9 +96,20 @@ export function MobileMediaCard({
     }
   }, [key, label, source, transport]);
 
+  const placeholder = useRef<HTMLDivElement>(null);
+  const [nearby, setNearby] = useState(typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (nearby || !placeholder.current) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) setNearby(true);
+    }, { rootMargin: "400px" });
+    observer.observe(placeholder.current);
+    return () => observer.disconnect();
+  }, [nearby]);
+
   // Auto-load images and small audio (so TTS audio replies play immediately on mobile!).
   useEffect(() => {
-    if (!transport || loaded || loading || error) return;
+    if (!nearby || !transport || loaded || loading || error) return;
     const shouldAuto =
       mediaKind === "image" ||
       (mediaKind === "audio" && (sizeHint === undefined || sizeHint <= AUTO_AUDIO_CAP));
@@ -110,7 +121,7 @@ export function MobileMediaCard({
     return () => {
       live = false;
     };
-  }, [error, fetchMedia, loaded, loading, mediaKind, sizeHint, transport]);
+  }, [nearby, error, fetchMedia, loaded, loading, mediaKind, sizeHint, transport]);
 
   const pct =
     progress && progress.total > 0 ? Math.min(100, Math.round((progress.loaded / progress.total) * 100)) : undefined;
@@ -133,7 +144,7 @@ export function MobileMediaCard({
       );
     }
     return (
-      <div className="m-media-card">
+      <div ref={placeholder} className="m-media-card">
         <div className="m-media-head">
           <span className="m-media-title">{titleText}</span>
           {!loading && (
@@ -150,7 +161,7 @@ export function MobileMediaCard({
 
   if (mediaKind === "audio") {
     return (
-      <div className="m-media-card m-media-audio">
+      <div ref={placeholder} className="m-media-card m-media-audio">
         <div className="m-media-head">
           <span className="m-media-badge audio">
             <FileAudio size={15} />

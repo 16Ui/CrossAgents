@@ -1,7 +1,10 @@
+import { initOffline } from "./offline";
+import { cacheScope, loadPairing } from "./store";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { startTheme } from "./theme";
 import "./styles.css";
+import { UpdatePrompt } from "./UpdatePrompt";
 import { App } from "./App";
 
 startTheme();
@@ -42,8 +45,9 @@ window.addEventListener("focusout", () => setTimeout(syncViewportHeight, 120));
 window.visualViewport?.addEventListener("resize", syncViewportHeight);
 window.visualViewport?.addEventListener("scroll", syncViewportHeight);
 
-createRoot(document.getElementById("root")!).render(
+void initOffline(cacheScope(loadPairing())).then(() => createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <App />
+    <UpdatePrompt />
   </StrictMode>,
-);
+));

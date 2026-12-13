@@ -1,6 +1,14 @@
 //! Live agent sessions: start, deliver messages one turn at a time, cancel, stop, and turn
 //! what happens inside a session into events.
 
+mod dispatch;
+use dispatch::run_turns;
+mod notices;
+mod recovery;
+use notices::NoticeState;
+#[cfg(test)]
+use notices::compose_notices;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +17,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use crossagents_core::store::DeliveryRecord;
 use crossagents_core::{
     Agent, AgentId, AgentKey, AgentStatus, AttachmentSupport, Capabilities, CarriedNotice,
     CoreError, DeliveryState, DeliveryStatus, DiffSource, DriverSession, EXTERNAL_PLUGIN, Envelope,
@@ -30,7 +39,8 @@ pub trait SessionSetup: Send + Sync {
     /// Prepares per-session extras for `agent`. `mcp_supported` comes from the resolved driver's
     /// `capabilities().mcp` so drivers without per-session MCP (e.g. `antigravity-native`) get a
     /// matching guide without unmounted MCP tool docs.
-    async fn prepare(&self, agent: &Agent, mcp_supported: bool) -> Result<SessionExtras, CoreError>;
+    async fn prepare(&self, agent: &Agent, mcp_supported: bool)
+    -> Result<SessionExtras, CoreError>;
 
     /// Only the environment of [`Self::prepare`], for taking a running session over
     /// (nothing new is issued for it).
@@ -38,9 +48,12 @@ pub trait SessionSetup: Send + Sync {
         Ok(self.prepare(agent, true).await?.env)
     }
 
-    /// Per-login reasoning levels from the most recent model discovery, if known.
-    async fn model_efforts(&self, _agent: &Agent, _model: &str) -> Option<Vec<String>> {
-        None
+    /// Some(empty) means the login is known but has no catalog yet.
+    async fn account_models(
+        &self,
+        _agent: &Agent,
+    ) -> Result<Option<Vec<crossagents_core::ModelInfo>>, CoreError> {
+        Ok(None)
     }
 
     /// How the agent's permission requests are decided: an override of its policy and a
@@ -132,7 +145,7 @@ impl From<CoreError> for SteerFailure {
 
 /// One fixed client id's first send: `Pending` while it is being delivered, `Done` after.
 enum ClientEntry {
-    Pending(Arc<Notify>),
+    Pending(tokio::sync::watch::Receiver<()>),
     Done(Delivery),
     /// The write may have reached the agent: a repeat must not write it again.
     Unknown(MessageId),
@@ -168,7 +181,12 @@ impl ClientLog {
     }
 
     /// Remembers a send that is being delivered, until it settles.
-    fn pending(&mut self, agent: AgentId, client: MessageId, wait: Arc<Notify>) {
+    fn pending(
+        &mut self,
+        agent: AgentId,
+        client: MessageId,
+        wait: tokio::sync::watch::Receiver<()>,
+    ) {
         self.agents
             .entry(agent)
             .or_default()
@@ -205,10 +223,15 @@ impl ClientLog {
         }
     }
 
-    /// Forgets everything kept for an agent that stopped or was archived: a repeat to a
-    /// session that is gone is a new turn, not the old delivery.
+    /// Evict the memory cache. Durable receipts still prevent replay.
     fn forget(&mut self, agent: AgentId) {
-        self.agents.remove(&agent);
+        if let Some(entries) = self.agents.get_mut(&agent) {
+            entries.order.clear();
+            entries.entries.retain(|_, entry| matches!(entry, ClientEntry::Pending(wait) if wait.has_changed().is_ok()));
+            if entries.entries.is_empty() {
+                self.agents.remove(&agent);
+            }
+        }
     }
 }
 
@@ -220,7 +243,7 @@ enum ClientClaim {
     /// not write it twice.
     RepeatUnknown(MessageId),
     /// The first send on this id: deliver, then [`Runtime::settle_client`] it.
-    First(Option<(MessageId, Arc<Notify>)>),
+    First(Option<(MessageId, tokio::sync::watch::Sender<()>)>),
 }
 
 /// What a first send on a client id settled to, for repeats.
@@ -243,6 +266,8 @@ impl Drop for Live {
 /// or jump the line.
 #[derive(Default)]
 struct Inbox {
+    /// Popping a turn and editing its waiting digest must be mutually exclusive.
+    turn: std::sync::Mutex<()>,
     waiting: std::sync::Mutex<VecDeque<(MessageId, Prompt)>>,
     /// The messages a person sent, waiting or running: work is not put ahead of them
     /// (docs/tasks/S1.md §3.3).
@@ -250,6 +275,9 @@ struct Inbox {
     /// The message whose turn is running.
     running: std::sync::Mutex<Option<MessageId>>,
     /// A turn is running.
+    // The next turn must not start until the prior interrupt RPC has returned.
+    interrupt: Mutex<()>,
+    cancelled: AtomicBool,
     busy: AtomicBool,
     closed: AtomicBool,
     notify: Notify,
@@ -398,6 +426,7 @@ impl Inbox {
             return None;
         }
         let message = waiting.pop_front()?;
+        self.cancelled.store(false, Ordering::Release);
         self.busy.store(true, Ordering::SeqCst);
         *self.running.lock().unwrap() = Some(message.0);
         Some(message)
@@ -446,12 +475,23 @@ impl Inbox {
 /// A message waiting for an agent outside the hub: id, sender, text.
 pub type Waiting = (MessageId, MessageSource, String);
 
+#[derive(Default)]
+struct AgentUnit {
+    lifecycle: Arc<Mutex<()>>,
+    // Finish a callback's writes before making a replacement session visible.
+    callbacks: Mutex<()>,
+    stop: tokio::sync::watch::Sender<()>,
+    going_home: AtomicBool,
+    archiving: AtomicBool,
+}
+
 type LiveMap = Arc<Mutex<HashMap<AgentId, Arc<Live>>>>;
 
 /// The agent config key that says its next session starts fresh ([`Runtime::renew`]). Unlike
 /// [`crossagents_core::CONTEXT_LOST`] it is not a warning: starting a round is not a loss.
 const NEW_SESSION: &str = "new_session";
 
+#[derive(Clone)]
 pub struct Runtime {
     bus: Arc<EventBus>,
     plugins: PluginRegistry,
@@ -462,29 +502,23 @@ pub struct Runtime {
     home: Option<PathBuf>,
     live: LiveMap,
     /// Serializes start/stop per agent without blocking other agents.
-    locks: Mutex<HashMap<AgentId, Arc<Mutex<()>>>>,
+    units: Arc<Mutex<HashMap<AgentId, Arc<AgentUnit>>>>,
     /// Pending notices: what is recorded, what is queued as a wake, and what a turn is reading.
     notice_state: Arc<NoticeState>,
     /// Messages for agents outside the hub, until they read them (`inbox_read`).
-    external: Mutex<HashMap<AgentId, Vec<Waiting>>>,
+    external: Arc<Mutex<HashMap<AgentId, Vec<Waiting>>>>,
     /// What changed about the agent that it has not been told yet (its model or effort, its
     /// name), by topic: said at the top of the next message it gets.
-    notices: Mutex<HashMap<AgentId, BTreeMap<String, String>>>,
-    /// Agents to send back to their workspace once their turn ends ([`Self::send_home`]
-    /// while they were busy).
-    going_home: Mutex<HashSet<AgentId>>,
-    /// Agents to archive once their turn ends ([`Self::archive_after_turn`] while they were
-    /// busy).
-    archiving: Mutex<HashSet<AgentId>>,
+    notices: Arc<Mutex<HashMap<AgentId, BTreeMap<String, String>>>>,
     /// The queues of agents whose session was renewed ([`Runtime::renew`]): their waiting
     /// messages go on into the next session, which takes them over in [`Runtime::install`].
-    carried: Mutex<HashMap<AgentId, Arc<Inbox>>>,
+    carried: Arc<Mutex<HashMap<AgentId, Arc<Inbox>>>>,
     /// Answers to teammates that were only written, to forward (crate::replies).
-    replies: std::sync::Mutex<crate::replies::ReplyTracker>,
+    replies: Arc<std::sync::Mutex<crate::replies::ReplyTracker>>,
     /// Each fixed client id's first delivery, by agent: a repeat gets it instead of a new
     /// turn (docs/tasks/DELIVERY-AUDIT.md §4).
-    clients: Mutex<ClientLog>,
-    generation: AtomicU64,
+    clients: Arc<Mutex<ClientLog>>,
+    generation: Arc<AtomicU64>,
     /// Where each session's CLI version is recorded as working or broken.
     cli_runs: Option<Arc<crate::cli_runs::CliRuns>>,
     /// Connected remote execution nodes (`crossagents node run`).
@@ -501,7 +535,7 @@ pub fn is_remote_agent(agent: &Agent) -> bool {
 
 /// Messages to an agent's event forwarder, kept in order with the session's own events.
 enum Control {
-    TurnStarted(MessageId),
+    TurnStarted(MessageId, tokio::sync::oneshot::Sender<Result<(), String>>),
     /// The turn's outcome, and what it changed when the hub works that out itself; the
     /// forwarder has published all of it once it answers.
     ///
@@ -536,18 +570,12 @@ pub struct Recovery {
     /// Their running turn was lost and closed as `interrupted`.
     pub interrupted: Vec<AgentId>,
     /// Messages that had not started and were queued again.
+    pub planned: usize,
+    pub waiting_for_node: usize,
+    pub failed: usize,
     pub requeued: usize,
     /// Runtime hosts nobody claimed, stopped.
     pub released: usize,
-}
-
-/// One agent's unfinished business in the event log.
-#[derive(Debug, Default)]
-struct Unfinished {
-    /// The turn that started and did not end.
-    running: Option<MessageId>,
-    /// Messages delivered that never started, in order.
-    waiting: Vec<(MessageId, Prompt)>,
 }
 
 impl Runtime {
@@ -558,16 +586,14 @@ impl Runtime {
             setup: None,
             home: None,
             live: LiveMap::default(),
-            locks: Mutex::default(),
+            units: Arc::new(Mutex::default()),
             notice_state: Arc::new(NoticeState::new()),
-            notices: Mutex::default(),
-            external: Mutex::default(),
-            going_home: Mutex::default(),
-            archiving: Mutex::default(),
-            carried: Mutex::default(),
-            replies: std::sync::Mutex::default(),
-            clients: Mutex::default(),
-            generation: AtomicU64::new(0),
+            notices: Arc::new(Mutex::default()),
+            external: Arc::new(Mutex::default()),
+            carried: Arc::new(Mutex::default()),
+            replies: Arc::new(std::sync::Mutex::default()),
+            clients: Arc::new(Mutex::default()),
+            generation: Arc::new(AtomicU64::new(0)),
             cli_runs: None,
             remote_nodes: None,
         }
@@ -736,263 +762,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Picks up where the previous hub left off, at hub start before anything else runs
-    /// (docs/PROCESS-SUPERVISION.md): takes over the agent processes it left running in
-    /// runtime hosts, closes the turns lost with it as `interrupted`, queues again the
-    /// messages that never started, and marks every other agent stopped. `since`: the
-    /// event seq to look back from (`None`: nothing to pick up but processes).
-    pub async fn recover(self: &Arc<Self>, since: Option<u64>) -> Result<Recovery, CoreError> {
-        let discovery = crossagents_drivers::host::discover().await;
-        let unfinished = match since {
-            Some(since) => self.unfinished(since).await?,
-            None => HashMap::new(),
-        };
-        // A wake that never started is rebuilt from the table. A turn this hub takes over
-        // keeps its notices, so poll does not open a second one.
-        let keep: Vec<MessageId> = unfinished
-            .values()
-            .filter_map(|work| work.running)
-            .collect();
-        if let Err(err) = self.store().release_stranded_notices(&keep).await {
-            tracing::warn!(error = %err, "cannot release notices the previous hub left");
-        }
-        let mut recovery = Recovery::default();
-        for agent in self.store().list_agents().await? {
-            let running = unfinished.get(&agent.id).and_then(|u| u.running);
-            let was_live = matches!(
-                agent.status,
-                AgentStatus::Idle | AgentStatus::Running | AgentStatus::Starting
-            );
-            let adopt = was_live
-                && !is_remote_agent(&agent)
-                && !discovery.live.is_empty()
-                && agent.plugin != EXTERNAL_PLUGIN
-                && agent.archived_at.is_none();
-            if adopt {
-                match self.adopt(&agent, running).await {
-                    Ok(true) => {
-                        recovery.adopted.push(agent.id);
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        tracing::warn!(agent = %agent.name, error = %err, "cannot take the agent over");
-                    }
-                }
-            }
-            set_status(&self.bus, agent.id, AgentStatus::Stopped).await;
-            if let Some(message_id) = running {
-                publish(
-                    &self.bus,
-                    EventKind::AgentWarning {
-                        id: agent.id,
-                        message: "the turn was interrupted: its process ended with the previous hub; it is not run again".into(),
-                    },
-                )
-                .await;
-                publish(
-                    &self.bus,
-                    EventKind::AgentTurnCompleted {
-                        id: agent.id,
-                        message_id,
-                        stop_reason: StopReason::Interrupted,
-                    },
-                )
-                .await;
-                if let Err(err) = self.store().settle_carried_notices(message_id, false).await {
-                    tracing::warn!(%message_id, error = %err, "cannot release notices from an interrupted turn");
-                }
-                recovery.interrupted.push(agent.id);
-            }
-        }
-        recovery.released = crossagents_drivers::host::release_unclaimed().await.len();
-        // Messages that never started go back in line, in the background: their agents
-        // start (or resume) as for any message.
-        for (id, work) in unfinished {
-            if work.waiting.is_empty() {
-                continue;
-            }
-            let Ok(agent) = self.store().get_agent(&AgentKey::Id(id)).await else {
-                continue;
-            };
-            if agent.plugin == EXTERNAL_PLUGIN || agent.archived_at.is_some() {
-                continue;
-            }
-            recovery.requeued += work.waiting.len();
-            let this = self.clone();
-            tokio::spawn(async move {
-                if let Err(err) = this.requeue(id, work.waiting).await {
-                    tracing::warn!(agent = %agent.name, error = %err, "cannot queue the agent's waiting messages again");
-                }
-            });
-        }
-        Ok(recovery)
-    }
-
-    /// What every agent left unfinished in the events after `since`: a turn that started
-    /// and did not end, messages that never started.
-    async fn unfinished(&self, since: u64) -> Result<HashMap<AgentId, Unfinished>, CoreError> {
-        let mut out: HashMap<AgentId, Unfinished> = HashMap::new();
-        let mut after = since;
-        loop {
-            let page = self.store().events_since(after, 500).await?;
-            let Some(last) = page.last().map(|e| e.seq) else {
-                return Ok(out);
-            };
-            after = last;
-            for event in page {
-                match event.kind {
-                    EventKind::AgentInput {
-                        id,
-                        message_id,
-                        text,
-                        attachments,
-                        from,
-                        ..
-                    } => {
-                        // A notice wake is rebuilt from the pending table, which survives
-                        // restart. Requeueing the message as well would deliver it twice.
-                        if from == Some(MessageSource::Notice) {
-                            continue;
-                        }
-                        out.entry(id)
-                            .or_default()
-                            .waiting
-                            .push((message_id, Prompt { text, attachments }));
-                    }
-                    EventKind::AgentInputUpdated {
-                        id,
-                        message_id,
-                        text,
-                    } => {
-                        if let Some(waiting) = out
-                            .get_mut(&id)
-                            .and_then(|u| u.waiting.iter_mut().find(|(m, _)| *m == message_id))
-                        {
-                            waiting.1.text = text;
-                        }
-                    }
-                    EventKind::AgentInputWithdrawn { id, message_id } => {
-                        if let Some(u) = out.get_mut(&id) {
-                            u.waiting.retain(|(m, _)| *m != message_id);
-                        }
-                    }
-                    EventKind::AgentTurnStarted { id, message_id } => {
-                        let u = out.entry(id).or_default();
-                        u.waiting.retain(|(m, _)| *m != message_id);
-                        u.running = Some(message_id);
-                    }
-                    EventKind::AgentTurnCompleted { id, message_id, .. } => {
-                        if let Some(u) = out.get_mut(&id)
-                            && u.running == Some(message_id)
-                        {
-                            u.running = None;
-                        }
-                    }
-                    EventKind::AgentRemoved { id, .. } => {
-                        out.remove(&id);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    /// Takes over the agent's process left running by the previous hub; `false` when there
-    /// is none to take over.
-    async fn adopt(&self, agent: &Agent, running: Option<MessageId>) -> Result<bool, CoreError> {
-        let Ok(resolved) = self.resolve_driver(agent).await else {
-            return Ok(false);
-        };
-        let Some(session_id) = self.store().last_session_id(agent.id).await? else {
-            return Ok(false);
-        };
-        // The same environment as at its start: it names the process to take over.
-        let env = match &self.setup {
-            Some(setup) => setup.environment(agent).await?,
-            None => Vec::new(),
-        };
-        let (permission, permissions) = match &self.setup {
-            Some(setup) => setup.permissions(agent).await,
-            None => (None, None),
-        };
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let (control_tx, control_rx) = mpsc::unbounded_channel();
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-        let spec = SessionSpec {
-            agent: agent.clone(),
-            mcp_servers: Vec::new(),
-            permission: permission.unwrap_or_else(|| permission_of(agent)),
-            permissions,
-            command: command_of(agent),
-            instructions: None,
-            env,
-            events: events_tx,
-        };
-        let Some(session) = resolved
-            .driver
-            .adopt(&session_id, running.is_some(), spec)
-            .await?
-        else {
-            return Ok(false);
-        };
-        let diff_dir = (!is_remote_agent(agent)
-            && !resolved.driver.capabilities().structured_diff)
-            .then(|| agent.cwd.clone());
-        self.install(
-            agent.id,
-            Arc::from(session),
-            Channels {
-                events: events_rx,
-                control_tx,
-                control_rx,
-                generation,
-            },
-            diff_dir,
-            running,
-            resolved.driver.capabilities().steer,
-        )
-        .await;
-        let status = if running.is_some() {
-            AgentStatus::Running
-        } else {
-            AgentStatus::Idle
-        };
-        set_status(&self.bus, agent.id, status).await;
-        publish(
-            &self.bus,
-            EventKind::AgentAdopted {
-                id: agent.id,
-                message_id: running,
-            },
-        )
-        .await;
-        Ok(true)
-    }
-
-    /// Puts messages delivered before the hub restarted back in the agent's line (they
-    /// were announced then; they are not announced again).
-    async fn requeue(
-        &self,
-        id: AgentId,
-        waiting: Vec<(MessageId, Prompt)>,
-    ) -> Result<(), CoreError> {
-        let agent = self.start(&AgentKey::Id(id)).await?;
-        let live = self
-            .live
-            .lock()
-            .await
-            .get(&agent.id)
-            .cloned()
-            .filter(|l| !l.inbox.is_closed())
-            .ok_or_else(|| CoreError::Agent(format!("agent {} stopped", agent.name)))?;
-        for message in waiting {
-            live.inbox.push(message, false);
-        }
-        self.announce_delivery(agent.id).await;
-        Ok(())
-    }
-
     /// The hub is going away: agents running in runtime hosts are left running for the
     /// next hub to take over (their waiting messages with them); the others are stopped.
     pub async fn leave(&self) {
@@ -1003,7 +772,9 @@ impl Runtime {
                 let _ = live.control.send(Control::Detached);
                 continue;
             }
+            let gate = self.notice_state.gate(id).await;
             self.withdraw_waiting(id, &live).await;
+            drop(gate);
             let _ = live.session.interrupt().await;
             live.session.shutdown().await;
             let _ = live.control.send(Control::Stopped);
@@ -1013,6 +784,8 @@ impl Runtime {
 
     /// Takes back every message still waiting in a session that goes away.
     async fn withdraw_waiting(&self, id: AgentId, live: &Live) {
+        let _admission = live.inbox.admit.lock().await;
+        live.inbox.close();
         self.withdraw_queue(id, &live.inbox).await;
     }
 
@@ -1026,6 +799,10 @@ impl Runtime {
             .map(|(m, _)| m)
             .collect();
         for message_id in waiting {
+            self.notice_state.clear_digest_if(id, message_id);
+            if let Err(err) = self.store().settle_carried_notices(message_id, false).await {
+                tracing::warn!(%message_id, error = %err, "cannot release notices on stop");
+            }
             publish(&self.bus, EventKind::AgentInputWithdrawn { id, message_id }).await;
         }
     }
@@ -1049,8 +826,21 @@ impl Runtime {
             .is_some_and(|queue| queue.has_waiting())
     }
 
+    async fn unit(&self, id: AgentId) -> Arc<AgentUnit> {
+        self.units.lock().await.entry(id).or_default().clone()
+    }
+
     async fn agent_lock(&self, id: AgentId) -> Arc<Mutex<()>> {
-        self.locks.lock().await.entry(id).or_default().clone()
+        self.unit(id).await.lifecycle.clone()
+    }
+
+    pub(crate) async fn forget_agent(&self, id: AgentId) {
+        self.units.lock().await.remove(&id);
+        self.notice_state.forget(id);
+        self.clients.lock().await.agents.remove(&id);
+        self.external.lock().await.remove(&id);
+        self.notices.lock().await.remove(&id);
+        self.carried.lock().await.remove(&id);
     }
 
     pub async fn is_live(&self, id: AgentId) -> bool {
@@ -1192,6 +982,15 @@ impl Runtime {
             Err(err) => return Err(err),
         };
 
+        if let Some(allowed) = self.model_levels(&agent, resolved.driver.as_ref()).await?
+            && let Some(effort) = effort_of(&agent)
+            && !allowed.iter().any(|a| a.eq_ignore_ascii_case(&effort))
+        {
+            return Err(CoreError::Unsupported(format!(
+                "model {:?} does not support effort {effort}",
+                agent.model
+            )));
+        }
         set_status(&self.bus, agent.id, AgentStatus::Starting).await;
         if let Some(message) = resolved.warning {
             publish(
@@ -1242,7 +1041,12 @@ impl Runtime {
         } else {
             None
         };
-        let opened = match previous {
+        let start = std::time::Instant::now();
+        let mut stop = self.unit(agent.id).await.stop.subscribe();
+        let opened = tokio::select! {
+            biased;
+            _=stop.changed()=>return Err(CoreError::Conflict("start cancelled".into())),
+            result=async {match previous {
             Some(previous) => match resolved.driver.resume(&previous, spec(&events_tx)).await {
                 Ok(session) => Ok(session),
                 Err(err) if carry => Err(CoreError::Agent(format!(
@@ -1268,7 +1072,8 @@ impl Runtime {
                 }
             },
             None => resolved.driver.open(spec(&events_tx)).await,
-        };
+        }}=>result};
+        tracing::debug!(id=%agent.id,elapsed_ms=start.elapsed().as_millis(),"driver open");
         drop(events_tx);
         let session: Arc<dyn DriverSession> = match opened {
             Ok(session) => Arc::from(session),
@@ -1365,7 +1170,10 @@ impl Runtime {
             let _ = live.control.send(Control::Stopped);
             set_status(&self.bus, agent.id, AgentStatus::Stopped).await;
         }
-        self.going_home.lock().await.remove(&agent.id);
+        self.unit(agent.id)
+            .await
+            .going_home
+            .swap(false, Ordering::AcqRel);
         if agent.cwd != dir {
             self.store().update_agent_cwd(agent.id, dir).await?;
         }
@@ -1390,7 +1198,10 @@ impl Runtime {
         match self.place(key, agent.home(), false).await {
             Ok(_) => Ok(true),
             Err(CoreError::Busy(_)) => {
-                self.going_home.lock().await.insert(agent.id);
+                self.unit(agent.id)
+                    .await
+                    .going_home
+                    .store(true, Ordering::Release);
                 // Its turn may have ended in between, with nobody left to notice.
                 self.settle_home(agent.id).await;
                 Ok(false)
@@ -1401,20 +1212,20 @@ impl Runtime {
 
     /// Moves an agent waiting to go home there, if it is idle now.
     async fn settle_home(&self, id: AgentId) {
-        if !self.going_home.lock().await.contains(&id) {
+        if !self.unit(id).await.going_home.load(Ordering::Acquire) {
             return;
         }
         let agent = match self.store().get_agent(&AgentKey::Id(id)).await {
             Ok(agent) => agent,
             Err(_) => {
-                self.going_home.lock().await.remove(&id);
+                self.unit(id).await.going_home.swap(false, Ordering::AcqRel);
                 return;
             }
         };
         match self.place(&AgentKey::Id(id), agent.home(), false).await {
             Ok(_) | Err(CoreError::Busy(_)) => {}
             Err(err) => {
-                self.going_home.lock().await.remove(&id);
+                self.unit(id).await.going_home.swap(false, Ordering::AcqRel);
                 tracing::warn!(%id, error = %err, "cannot send the agent home");
             }
         }
@@ -1428,7 +1239,10 @@ impl Runtime {
             self.archive(&AgentKey::Id(agent.id), true).await?;
             return Ok(true);
         }
-        self.archiving.lock().await.insert(agent.id);
+        self.unit(agent.id)
+            .await
+            .archiving
+            .store(true, Ordering::Release);
         // Its turn may have ended in between, with nobody left to notice.
         self.settle_archive(agent.id).await;
         Ok(false)
@@ -1436,11 +1250,11 @@ impl Runtime {
 
     /// Archives an agent waiting to be, if it is idle now.
     async fn settle_archive(&self, id: AgentId) {
-        if !self.archiving.lock().await.contains(&id) || self.is_busy(id).await {
+        if !self.unit(id).await.archiving.load(Ordering::Acquire) || self.is_busy(id).await {
             return;
         }
         // Taken out first, so that two turns ending together archive it once.
-        if !self.archiving.lock().await.remove(&id) {
+        if !self.unit(id).await.archiving.swap(false, Ordering::AcqRel) {
             return;
         }
         if let Err(err) = self.archive(&AgentKey::Id(id), true).await {
@@ -1451,7 +1265,7 @@ impl Runtime {
     /// Follows turns ending, to send home (or archive) the agents that were busy when asked.
     pub fn watch_moves(self: &Arc<Self>) {
         let this = self.clone();
-        let mut events = self.bus.subscribe();
+        let mut events = self.bus.reliable();
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
@@ -1461,23 +1275,35 @@ impl Runtime {
                             | EventKind::AgentStatusChanged { id, .. } => id,
                             _ => continue,
                         };
-                        if this.going_home.lock().await.contains(&id) {
+                        if this.unit(id).await.going_home.load(Ordering::Acquire) {
                             let this = this.clone();
                             tokio::spawn(async move { this.settle_home(id).await });
                         }
-                        if this.archiving.lock().await.contains(&id) {
+                        if this.unit(id).await.archiving.load(Ordering::Acquire) {
                             let this = this.clone();
                             tokio::spawn(async move { this.settle_archive(id).await });
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let ids: Vec<AgentId> =
-                            this.going_home.lock().await.iter().copied().collect();
+                        let ids: Vec<AgentId> = this
+                            .units
+                            .lock()
+                            .await
+                            .iter()
+                            .filter(|(_, u)| u.going_home.load(Ordering::Acquire))
+                            .map(|(id, _)| *id)
+                            .collect();
                         for id in ids {
                             this.settle_home(id).await;
                         }
-                        let ids: Vec<AgentId> =
-                            this.archiving.lock().await.iter().copied().collect();
+                        let ids: Vec<AgentId> = this
+                            .units
+                            .lock()
+                            .await
+                            .iter()
+                            .filter(|(_, u)| u.archiving.load(Ordering::Acquire))
+                            .map(|(id, _)| *id)
+                            .collect();
                         for id in ids {
                             this.settle_archive(id).await;
                         }
@@ -1493,7 +1319,7 @@ impl Runtime {
     /// through the task tools, and their turn texts are not meant for the lead.
     pub fn watch_replies(self: &Arc<Self>) {
         let this = self.clone();
-        let mut events = self.bus.subscribe();
+        let mut events = self.bus.reliable();
         tokio::spawn(async move {
             loop {
                 let event = match events.recv().await {
@@ -1705,20 +1531,28 @@ impl Runtime {
             ),
             Err(_) => (StreamRules::default(), None),
         };
+        let unit = self.unit(id).await;
+        let _install = unit.callbacks.lock().await;
+        self.live.lock().await.insert(id, live);
         tokio::spawn(forward_events(
             self.bus.clone(),
             id,
             events,
             control_rx,
+            unit.clone(),
+            adopted,
             self.live.clone(),
             generation,
             rules,
+            self.notice_state.clone(),
             witness,
         ));
         if adopted.is_some() {
+            *inbox.running.lock().unwrap() = adopted;
             inbox.busy.store(true, Ordering::SeqCst);
         }
         tokio::spawn(run_turns(
+            id,
             session,
             inbox.clone(),
             control_tx,
@@ -1727,7 +1561,6 @@ impl Runtime {
             self.notice_state.clone(),
             self.store().clone(),
         ));
-        self.live.lock().await.insert(id, live);
         inbox
     }
 
@@ -1811,7 +1644,7 @@ impl Runtime {
     ) -> Result<Delivery, SteerFailure> {
         self.note_send(key, &envelope).await;
         let stored = self.store().get_agent(key).await?;
-        let claim = self.claim_client(stored.id, client_message_id).await;
+        let claim = self.claim_client(stored.id, client_message_id).await?;
         let claimed = match claim {
             ClientClaim::Repeat(delivery) => return Ok(delivery),
             ClientClaim::RepeatUnknown(message_id) => {
@@ -1822,23 +1655,31 @@ impl Runtime {
             }
             ClientClaim::First(claimed) => claimed,
         };
-        let outcome = self.steer_once(key, envelope).await;
-        // A steer that went in or was queued is this client id's answer from now on; one
-        // whose write timed out is answered "unknown" again, never written twice; a refused
-        // one frees the id, so the same id can try again.
-        let settled = match &outcome {
-            Ok(delivery) => Settled::Delivery(delivery),
-            Err(SteerFailure::Unknown { message_id, .. }) => Settled::Unknown(*message_id),
-            Err(_) => Settled::Nothing,
-        };
-        self.settle_client(stored.id, claimed, settled).await;
-        outcome
+        // Once claimed, the commit and queue handoff outlive the HTTP request.
+        let runtime = self.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let outcome = runtime.steer_once(&key, envelope, client_message_id).await;
+            // A steer that went in or was queued is this client id's answer from now on; one
+            // whose write timed out is answered "unknown" again, never written twice; a refused
+            // one frees the id, so the same id can try again.
+            let settled = match &outcome {
+                Ok(delivery) => Settled::Delivery(delivery),
+                Err(SteerFailure::Unknown { message_id, .. }) => Settled::Unknown(*message_id),
+                Err(_) => Settled::Nothing,
+            };
+            runtime.settle_client(stored.id, claimed, settled).await;
+            outcome
+        })
+        .await
+        .map_err(|e| CoreError::OutcomeUnknown(e.to_string()))?
     }
 
     async fn steer_once(
         &self,
         key: &AgentKey,
         envelope: Envelope,
+        client: Option<MessageId>,
     ) -> Result<Delivery, SteerFailure> {
         let message_id = envelope.id;
         let stored = self.store().get_agent(key).await?;
@@ -1851,7 +1692,7 @@ impl Runtime {
         let Some(live) = live else {
             // Archived, or an agent outside the hub: `deliver` says what happens to it.
             return self
-                .deliver(key, envelope, false, None, None)
+                .deliver_once(key, envelope, false, client, None)
                 .await
                 .map_err(Into::into);
         };
@@ -1865,7 +1706,7 @@ impl Runtime {
                 QueuedReason::NoActiveTurn
             };
             return self
-                .deliver(key, envelope, false, None, Some(reason))
+                .deliver_once(key, envelope, false, client, Some(reason))
                 .await
                 .map_err(Into::into);
         }
@@ -1902,7 +1743,28 @@ impl Runtime {
             text: sent,
             attachments: envelope.attachments.clone(),
         };
-        match live.session.steer(message_id, &prompt).await {
+        self.store()
+            .reserve_steer(stored.id, message_id, client)
+            .await?;
+        let response = tokio::time::timeout(
+            Duration::from_secs(90),
+            live.session.steer(message_id, &prompt),
+        )
+        .await
+        .unwrap_or_else(|_| Err(CoreError::OutcomeUnknown("steer response timed out".into())));
+        if !self
+            .live
+            .lock()
+            .await
+            .get(&stored.id)
+            .is_some_and(|active| active.generation == live.generation)
+        {
+            return Err(SteerFailure::Unknown {
+                message_id,
+                error: "session replaced during steer".into(),
+            });
+        }
+        match response {
             Ok(()) => {
                 if !consumed.is_empty() {
                     let mut notices = self.notices.lock().await;
@@ -1915,17 +1777,29 @@ impl Runtime {
                         }
                     }
                 }
-                publish(
-                    &self.bus,
-                    EventKind::AgentSteered {
-                        id: stored.id,
+                if let Err(err) = self
+                    .bus
+                    .publish_delivery(
+                        EventKind::AgentSteered {
+                            id: stored.id,
+                            message_id,
+                            text: display,
+                            from: Some(envelope.from),
+                            attachments: envelope.attachments,
+                        },
+                        Some(DeliveryRecord {
+                            client,
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                {
+                    // The CLI may already have the message. Never retry a write on a logging error.
+                    return Err(SteerFailure::Unknown {
                         message_id,
-                        text: display,
-                        from: Some(envelope.from),
-                        attachments: envelope.attachments,
-                    },
-                )
-                .await;
+                        error: err.to_string(),
+                    });
+                }
                 Ok(Delivery {
                     message_id,
                     queued: false,
@@ -1945,7 +1819,8 @@ impl Runtime {
                             QueuedReason::NoActiveTurn
                         };
                         tracing::debug!(%message_id, %err, ?reason, "cannot steer; queueing the message");
-                        self.deliver(key, envelope, false, None, Some(reason))
+                        self.store().release_steer(message_id).await?;
+                        self.deliver_once(key, envelope, false, client, Some(reason))
                             .await
                             .map_err(Into::into)
                     }
@@ -1955,16 +1830,25 @@ impl Runtime {
                     // (docs/tasks/DELIVERY-AUDIT.md §3, §4).
                     CoreError::OutcomeUnknown(_) => {
                         tracing::warn!(%message_id, %err, "a steered message may not have arrived");
-                        publish(
-                            &self.bus,
-                            EventKind::AgentInputRefused {
-                                id: stored.id,
-                                message_id,
-                                text: envelope.text,
-                                reason: QueuedReason::OutcomeUnknown,
-                            },
-                        )
-                        .await;
+                        if let Err(err) = self
+                            .bus
+                            .publish_delivery(
+                                EventKind::AgentInputRefused {
+                                    id: stored.id,
+                                    message_id,
+                                    text: envelope.text,
+                                    reason: QueuedReason::OutcomeUnknown,
+                                },
+                                client.map(|id| DeliveryRecord {
+                                    client: Some(id),
+                                    ..Default::default()
+                                }),
+                            )
+                            .await
+                        {
+                            // The CLI may already have the message. Never retry a write on a logging error.
+                            tracing::error!(%message_id, %err, "cannot persist steer outcome");
+                        }
                         Err(SteerFailure::Unknown {
                             message_id,
                             error: err.to_string(),
@@ -1997,28 +1881,70 @@ impl Runtime {
     }
 
     /// The delivery a repeat of `client` already got, or the first claim on that id.
-    async fn claim_client(&self, agent: AgentId, client: Option<MessageId>) -> ClientClaim {
+    async fn claim_client(
+        &self,
+        agent: AgentId,
+        client: Option<MessageId>,
+    ) -> Result<ClientClaim, CoreError> {
         let Some(client) = client else {
-            return ClientClaim::First(None);
+            return Ok(ClientClaim::First(None));
         };
         loop {
             let mut clients = self.clients.lock().await;
             match clients.get(agent, client) {
-                Some(ClientEntry::Done(delivery)) => return ClientClaim::Repeat(delivery.clone()),
+                Some(ClientEntry::Done(delivery)) => {
+                    return Ok(ClientClaim::Repeat(delivery.clone()));
+                }
                 Some(ClientEntry::Unknown(message_id)) => {
-                    return ClientClaim::RepeatUnknown(*message_id);
+                    return Ok(ClientClaim::RepeatUnknown(*message_id));
                 }
-                Some(ClientEntry::Pending(wait)) => {
-                    let wait = wait.clone();
+                Some(ClientEntry::Pending(wait)) if wait.has_changed().is_ok() => {
+                    // The owner drops its sender on completion *or cancellation*.
+                    let mut wait = wait.clone();
                     drop(clients);
-                    // The first send is still in flight: answer with what it found, not
-                    // with a second delivery.
-                    wait.notified().await;
+                    let _ = wait.changed().await;
                 }
-                None => {
-                    let wait = Arc::new(Notify::new());
-                    clients.pending(agent, client, wait.clone());
-                    return ClientClaim::First(Some((client, wait)));
+                None | Some(ClientEntry::Pending(_)) => {
+                    let (owner, wait) = tokio::sync::watch::channel(());
+                    clients.pending(agent, client, wait);
+                    drop(clients);
+                    // Reserve this id before I/O. Other agents and ids remain independent.
+                    let receipt = self.store().client_delivery(agent, client).await;
+                    let answer = match receipt {
+                        Ok(Some(EventKind::AgentInput {
+                            message_id,
+                            queued,
+                            queued_reason,
+                            ..
+                        })) => {
+                            ClientClaim::Repeat(Delivery::new(message_id, queued, queued_reason))
+                        }
+                        Ok(Some(EventKind::AgentSteered { message_id, .. })) => {
+                            ClientClaim::Repeat(Delivery {
+                                message_id,
+                                queued: false,
+                                queued_reason: None,
+                                steered: true,
+                            })
+                        }
+                        Ok(Some(EventKind::AgentInputRefused { message_id, .. })) => {
+                            ClientClaim::RepeatUnknown(message_id)
+                        }
+                        Ok(_) => return Ok(ClientClaim::First(Some((client, owner)))),
+                        Err(err) => {
+                            self.settle_client(agent, Some((client, owner)), Settled::Nothing)
+                                .await;
+                            return Err(err);
+                        }
+                    };
+                    let settled = match &answer {
+                        ClientClaim::Repeat(delivery) => Settled::Delivery(delivery),
+                        ClientClaim::RepeatUnknown(id) => Settled::Unknown(*id),
+                        ClientClaim::First(_) => unreachable!(),
+                    };
+                    self.settle_client(agent, Some((client, owner)), settled)
+                        .await;
+                    return Ok(answer);
                 }
             }
         }
@@ -2029,7 +1955,7 @@ impl Runtime {
     async fn settle_client(
         &self,
         agent: AgentId,
-        claimed: Option<(MessageId, Arc<Notify>)>,
+        claimed: Option<(MessageId, tokio::sync::watch::Sender<()>)>,
         settled: Settled<'_>,
     ) {
         let Some((client, wait)) = claimed else {
@@ -2038,88 +1964,7 @@ impl Runtime {
         let mut clients = self.clients.lock().await;
         clients.settle(agent, client, settled);
         drop(clients);
-        wait.notify_one();
-    }
-
-    /// Records a notice, then wakes only when its class says to.
-    ///
-    /// Silent notices wait for the next wake. Batch notices wake together once the quiet
-    /// interval after the latest has passed, or the maximum wait after the earliest,
-    /// whichever comes first. Unblock, Decide and RunDone wake at once. A wake is one
-    /// message: actions first, then silent changes, each line marked with its class. The
-    /// same topic replaces the previous line and keeps `first_at`. Rows are deleted only
-    /// when the turn that carried them ends successfully. An archived agent keeps the row
-    /// and is not delivered to.
-    pub async fn notify(
-        &self,
-        key: &AgentKey,
-        topic: &str,
-        line: &str,
-        class: NoticeClass,
-    ) -> Result<(), CoreError> {
-        let stored = self.store().get_agent(key).await?;
-        let _gate = self.notice_state.gate.lock().await;
-        let now = Utc::now();
-        self.store()
-            .upsert_pending_notice(&PendingNotice {
-                agent: stored.id,
-                topic: topic.to_owned(),
-                line: line.to_owned(),
-                class,
-                first_at: now,
-                updated_at: now,
-                carried_by: None,
-                wake_tries: 0,
-            })
-            .await?;
-        publish(
-            &self.bus,
-            EventKind::NoticeRecorded {
-                id: stored.id,
-                topic: topic.to_owned(),
-                line: line.to_owned(),
-                class,
-            },
-        )
-        .await;
-        let rows = self.store().list_pending_notices(Some(stored.id)).await?;
-        if stored.archived_at.is_some() {
-            return Ok(());
-        }
-        if self.has_waiting_digest(stored.id).await || self.should_wake(stored.id, &rows) {
-            self.sync_digest(&stored, &rows).await?;
-        }
-        Ok(())
-    }
-
-    /// Wakes agents whose pending batch window has elapsed, or who still have an immediate
-    /// notice. Called on the reminder tick and after a restart.
-    pub async fn poll_notice_wakes(&self) -> Result<(), CoreError> {
-        let _gate = self.notice_state.gate.lock().await;
-        let rows = self.store().list_pending_notices(None).await?;
-        let mut by_agent: HashMap<AgentId, Vec<PendingNotice>> = HashMap::new();
-        for row in rows {
-            by_agent.entry(row.agent).or_default().push(row);
-        }
-        for (id, rows) in by_agent {
-            let Ok(agent) = self.store().get_agent(&AgentKey::Id(id)).await else {
-                continue;
-            };
-            // Archived agents are not delivered to. The rows stay on this agent id, so a
-            // later session of the same agent still has them.
-            if agent.archived_at.is_some() {
-                continue;
-            }
-            let stale = self.notice_state.digest_message(id).is_some()
-                && !self.has_waiting_digest(id).await;
-            if !stale && !self.should_wake(id, &rows) {
-                continue;
-            }
-            if let Err(err) = self.sync_digest(&agent, &rows).await {
-                tracing::warn!(agent = %agent.name, error = %err, "cannot deliver notices");
-            }
-        }
-        Ok(())
+        drop(wait);
     }
 
     /// Delivers a message ahead of everything waiting and interrupts the running turn, so it
@@ -2145,20 +1990,29 @@ impl Runtime {
         queued_reason: Option<QueuedReason>,
     ) -> Result<Delivery, CoreError> {
         let stored = self.store().get_agent(key).await?;
-        let claimed = match self.claim_client(stored.id, client_message_id).await {
+        let claimed = match self.claim_client(stored.id, client_message_id).await? {
             ClientClaim::Repeat(delivery) => return Ok(delivery),
             ClientClaim::RepeatUnknown(_) => {
                 return Err(CoreError::OutcomeUnknown(UNKNOWN_REPEAT.into()));
             }
             ClientClaim::First(claimed) => claimed,
         };
-        let outcome = self.deliver_once(key, envelope, first, queued_reason).await;
-        let settled = match &outcome {
-            Ok(delivery) => Settled::Delivery(delivery),
-            Err(_) => Settled::Nothing,
-        };
-        self.settle_client(stored.id, claimed, settled).await;
-        outcome
+        // Once claimed, the commit and queue handoff outlive the HTTP request.
+        let runtime = self.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let outcome = runtime
+                .deliver_once(&key, envelope, first, client_message_id, queued_reason)
+                .await;
+            let settled = match &outcome {
+                Ok(delivery) => Settled::Delivery(delivery),
+                Err(_) => Settled::Nothing,
+            };
+            runtime.settle_client(stored.id, claimed, settled).await;
+            outcome
+        })
+        .await
+        .map_err(|e| CoreError::OutcomeUnknown(e.to_string()))?
     }
 
     async fn deliver_once(
@@ -2166,6 +2020,7 @@ impl Runtime {
         key: &AgentKey,
         envelope: Envelope,
         first: bool,
+        client: Option<MessageId>,
         queued_reason: Option<QueuedReason>,
     ) -> Result<Delivery, CoreError> {
         let Envelope {
@@ -2193,108 +2048,61 @@ impl Runtime {
                 stored.name
             )));
         }
-        if stored.plugin == EXTERNAL_PLUGIN {
-            let _human_gate = if from == MessageSource::Human {
-                Some(self.notice_state.gate.lock().await)
-            } else {
-                None
-            };
-            let carried = if _human_gate.is_some() {
-                self.absorb_pending_locked(stored.id, None).await
-            } else {
-                None
-            };
-            if let Some(message_id) = carried.as_ref().and_then(|c| c.withdrawn) {
-                publish(
-                    &self.bus,
-                    EventKind::AgentInputWithdrawn {
-                        id: stored.id,
-                        message_id,
-                    },
-                )
-                .await;
-            }
-            let notices = carried
-                .as_ref()
-                .map(|c| c.lines.clone())
-                .unwrap_or_default();
-            publish(
-                &self.bus,
-                EventKind::AgentInput {
-                    id: stored.id,
-                    message_id,
-                    text: text.clone(),
-                    queued: true,
-                    from: Some(from),
-                    reply_to,
-                    thread,
-                    reply_excerpt,
-                    attachments: attachments.clone(),
-                    session_refs: session_refs.clone(),
-                    notices,
-                    queued_reason: Some(QueuedReason::ExternalAgent),
-                },
+        let agent = stored;
+        let live = if agent.plugin == EXTERNAL_PLUGIN {
+            None
+        } else {
+            self.start(&AgentKey::Id(agent.id)).await?;
+            Some(
+                self.live
+                    .lock()
+                    .await
+                    .get(&agent.id)
+                    .cloned()
+                    .filter(|l| !l.inbox.is_closed())
+                    .ok_or_else(|| CoreError::Agent(format!("agent {} stopped", agent.name)))?,
             )
-            .await;
-            let mut text = self.with_notices(stored.id, text).await;
-            if let Some(ctx) = &session_context {
-                text = if text.trim().is_empty() {
-                    ctx.clone()
-                } else {
-                    format!("{text}\n\n{ctx}")
-                };
-            }
-            if let Some(carried) = &carried {
-                text = format!("{text}\n\n{}", carried.text);
-            }
-            self.external
-                .lock()
-                .await
-                .entry(stored.id)
-                .or_default()
-                .push((
-                    message_id,
-                    from,
-                    Prompt { text, attachments }.with_references(),
-                ));
-            if let Some(carried) = &carried {
-                self.mark_carried(stored.id, message_id, &carried.rows)
-                    .await;
-            }
-            self.announce_delivery(stored.id).await;
-            return Ok(Delivery::new(
-                message_id,
-                true,
-                Some(QueuedReason::ExternalAgent),
-            ));
-        }
-        let agent = self.start(key).await?;
-        let live = self
-            .live
-            .lock()
-            .await
-            .get(&agent.id)
-            .cloned()
-            .filter(|l| !l.inbox.is_closed())
-            .ok_or_else(|| CoreError::Agent(format!("agent {} stopped", agent.name)))?;
+        };
         // Gate before the admission lock: recording a notice takes the gate and then this
         // lock, and the other order deadlocks. A person's message carries pending notices.
         let _human_gate = if from == MessageSource::Human {
-            Some(self.notice_state.gate.lock().await)
+            Some(self.notice_state.gate(agent.id).await)
         } else {
             None
         };
         // Deciding whether it waits and putting it in line are one step: two concurrent
         // sends cannot both be told they are next (docs/tasks/DELIVERY-AUDIT.md §7, item 8).
-        let admission = live.inbox.admit.lock().await;
+        let admission = match &live {
+            Some(live) => Some(live.inbox.admit.lock().await),
+            None => None,
+        };
+        if let Some(current) = &live
+            && (current.inbox.is_closed()
+                || !self
+                    .live
+                    .lock()
+                    .await
+                    .get(&agent.id)
+                    .is_some_and(|l| l.generation == current.generation))
+        {
+            return Err(CoreError::Conflict(
+                "session replaced during admission".into(),
+            ));
+        }
+        let interrupted = live.as_ref().and_then(|l| *l.inbox.running.lock().unwrap());
         let carried = if _human_gate.is_some() {
-            self.absorb_pending_locked(agent.id, Some(&live.inbox))
+            self.absorb_pending_locked(agent.id, live.as_ref().map(|l| &*l.inbox))
                 .await
         } else {
             None
         };
-        let (queued, queue_reason) = live.inbox.queue_state();
-        let queued_reason = queued_reason.or(queue_reason);
+        let (queued, queued_reason) = match &live {
+            Some(live) => {
+                let (queued, reason) = live.inbox.queue_state();
+                (queued, queued_reason.or(reason))
+            }
+            None => (true, Some(QueuedReason::ExternalAgent)),
+        };
         if let Some(message_id) = carried.as_ref().and_then(|c| c.withdrawn) {
             publish(
                 &self.bus,
@@ -2310,27 +2118,35 @@ impl Runtime {
             .map(|c| c.lines.clone())
             .unwrap_or_default();
         // Published before the message can start a turn, so clients see the input first.
-        publish(
-            &self.bus,
-            EventKind::AgentInput {
-                id: agent.id,
-                message_id,
-                text: text.clone(),
-                queued,
-                from: Some(from),
-                reply_to,
-                thread,
-                reply_excerpt,
-                attachments: attachments.clone(),
-                session_refs,
-                notices,
-                queued_reason,
-            },
-        )
-        .await;
+        let input = EventKind::AgentInput {
+            id: agent.id,
+            message_id,
+            text: text.clone(),
+            queued,
+            from: Some(from),
+            reply_to,
+            thread,
+            reply_excerpt,
+            attachments: attachments.clone(),
+            session_refs,
+            notices,
+            queued_reason,
+        };
         // What changed since the last message (model, effort, name) is told before it; the
         // conversation shows it as a note of its own (e.g. `agent.model_changed`).
-        let mut text = self.with_notices(agent.id, text).await;
+        let notes = self
+            .notices
+            .lock()
+            .await
+            .remove(&agent.id)
+            .unwrap_or_default();
+        let display = text;
+        let mut text = if notes.is_empty() {
+            display.clone()
+        } else {
+            let lines: Vec<_> = notes.values().map(String::as_str).collect();
+            format!("{}\n\n{display}", lines.join("\n"))
+        };
         if let Some(ctx) = &session_context {
             text = if text.trim().is_empty() {
                 ctx.clone()
@@ -2342,20 +2158,58 @@ impl Runtime {
         if let Some(carried) = &carried {
             text = format!("{text}\n\n{}", carried.text);
         }
-        if from == MessageSource::Human {
-            live.inbox.from_person.lock().unwrap().insert(message_id);
+        let record = (from != MessageSource::Notice || client.is_some()).then(|| DeliveryRecord {
+            client,
+            prompt_override: (text != display).then(|| text.clone()),
+            first: first && live.is_some(),
+            carried_topics: carried
+                .iter()
+                .flat_map(|c| c.rows.iter().map(|row| row.topic.clone()))
+                .collect(),
+        });
+        if let Err(err) = self.bus.publish_delivery(input, record).await {
+            let mut pending = self.notices.lock().await;
+            for (topic, line) in notes {
+                pending
+                    .entry(agent.id)
+                    .or_default()
+                    .entry(topic)
+                    .or_insert(line);
+            }
+            drop(pending);
+            if let Some(withdrawn) = carried.as_ref().and_then(|c| c.withdrawn) {
+                self.release_withdrawn(&agent, withdrawn).await;
+            }
+            return Err(err);
         }
-        live.inbox
-            .push((message_id, Prompt { text, attachments }), first);
+        let prompt = Prompt { text, attachments };
+        if let Some(live) = &live {
+            if from == MessageSource::Human {
+                live.inbox.from_person.lock().unwrap().insert(message_id);
+            }
+            live.inbox.push((message_id, prompt), first);
+        } else {
+            self.external
+                .lock()
+                .await
+                .entry(agent.id)
+                .or_default()
+                .push((message_id, from, prompt.with_references()));
+        }
         if let Some(carried) = &carried {
-            self.mark_carried(agent.id, message_id, &carried.rows).await;
+            self.publish_carried(agent.id, message_id, &carried.rows)
+                .await;
         }
         drop(admission);
+        drop(_human_gate);
         // The announcement is what clients show as "busy"/"next"; it reads the inbox, so it
         // says `turn` with the messages behind the running turn, or `starting` for the first.
         self.announce_delivery(agent.id).await;
-        if first && queued {
-            let _ = live.session.interrupt().await;
+        if first
+            && queued
+            && let Some(live) = &live
+        {
+            let _ = Self::interrupt_turn(live, interrupted).await;
         }
         Ok(Delivery::new(message_id, queued, queued_reason))
     }
@@ -2383,6 +2237,10 @@ impl Runtime {
             ));
         };
         let admission = live.inbox.admit.lock().await;
+        let interrupted = *live.inbox.running.lock().unwrap();
+        if live.inbox.is_waiting(message_id) {
+            self.store().promote_message(message_id).await?;
+        }
         let Some(queued) = live.inbox.promote(message_id) else {
             drop(admission);
             return Err(CoreError::Conflict(
@@ -2391,429 +2249,72 @@ impl Runtime {
         };
         drop(admission);
         if queued {
-            let _ = live.session.interrupt().await;
+            let _ = Self::interrupt_turn(&live, interrupted).await;
         }
         let reason = queued.then_some(QueuedReason::TurnRunning);
         Ok(Delivery::new(message_id, queued, reason))
     }
 
-    /// Pending notices a person's message should carry. Caller holds [`NoticeState::gate`].
-    /// Versions already being read in a turn stay there. `None` when there is nothing new.
-    async fn absorb_pending_locked(&self, id: AgentId, inbox: Option<&Inbox>) -> Option<Carried> {
-        let rows = self
-            .store()
-            .list_pending_notices(Some(id))
-            .await
-            .unwrap_or_default();
-        let inflight = self.notice_state.inflight_versions(id);
-        let withdrawn = self.withdraw_waiting_digest(id, inbox).await;
-        // A version already being read stays with that turn. A waiting wake was just
-        // withdrawn, so its rows move onto this message.
-        let active: Vec<PendingNotice> = rows
-            .into_iter()
-            .filter(|row| {
-                if version_inflight(row, &inflight) {
-                    return false;
-                }
-                match row.carried_by {
-                    Some(by) => Some(by) == withdrawn,
-                    None => true,
-                }
-            })
-            .collect();
-        if active.is_empty() {
-            return None;
-        }
-        let (text, lines) = compose_notices(&active);
-        Some(Carried {
-            withdrawn,
-            text,
-            lines,
-            rows: active,
-        })
-    }
-
-    async fn mark_carried(&self, id: AgentId, message: MessageId, rows: &[PendingNotice]) {
-        if rows.is_empty() {
-            return;
-        }
-        if let Err(err) = self
-            .store()
-            .mark_notices_carried(id, &versions_of(rows), message)
-            .await
-        {
-            tracing::warn!(%id, error = %err, "cannot mark notices carried by a message");
-            return;
-        }
-        self.publish_carried(id, message, rows).await;
-    }
-
-    /// Tells the event log which notices a message carries from now on (`notice.carried`, read
-    /// by round accounting). Published once the store has marked them.
-    async fn publish_carried(&self, id: AgentId, message: MessageId, rows: &[PendingNotice]) {
-        let notices = rows
-            .iter()
-            .map(|row| CarriedNotice {
-                line: row.line.clone(),
-                class: row.class,
-                topic: row.topic.clone(),
-            })
-            .collect();
-        publish(
-            &self.bus,
-            EventKind::NoticeCarried {
-                id,
-                message_id: message,
-                notices,
-            },
-        )
-        .await;
-    }
-
-    /// Automatic wakes of one version that failed. After this many, it only rides along.
-    const fn notice_auto_limit() -> u32 {
-        2
-    }
-
-    fn can_start_wake(&self, id: AgentId, row: &PendingNotice) -> bool {
-        let inflight = self.notice_state.inflight_versions(id);
-        row.carried_by.is_none()
-            && row.wake_tries < Self::notice_auto_limit()
-            && !version_inflight(row, &inflight)
-    }
-
-    fn free_rows(&self, id: AgentId, rows: &[PendingNotice]) -> Vec<PendingNotice> {
-        let inflight = self.notice_state.inflight_versions(id);
-        rows.iter()
-            .filter(|row| row.carried_by.is_none() && !version_inflight(row, &inflight))
-            .cloned()
-            .collect()
-    }
-
-    fn should_wake(&self, id: AgentId, rows: &[PendingNotice]) -> bool {
-        let mut immediate = false;
-        let mut first: Option<DateTime<Utc>> = None;
-        let mut last: Option<DateTime<Utc>> = None;
-        for row in rows.iter().filter(|row| self.can_start_wake(id, row)) {
-            if row.class.wakes_immediately() {
-                immediate = true;
-            }
-            if row.class == NoticeClass::Batch {
-                first = Some(first.map_or(row.first_at, |at| at.min(row.first_at)));
-                last = Some(last.map_or(row.updated_at, |at| at.max(row.updated_at)));
-            }
-        }
-        if immediate {
-            return true;
-        }
-        match (first, last) {
-            (Some(first), Some(last)) => {
-                Utc::now()
-                    >= batch_deadline(
-                        first,
-                        last,
-                        self.notice_state.quiet(),
-                        self.notice_state.max_wait(),
-                    )
-            }
-            _ => false,
-        }
-    }
-
-    async fn has_waiting_digest(&self, id: AgentId) -> bool {
-        let Some(message) = self.notice_state.digest_message(id) else {
-            return false;
-        };
-        if let Some(live) = self.live.lock().await.get(&id)
-            && live.inbox.is_waiting(message)
-        {
-            return true;
-        }
-        self.external_has(id, message).await
-    }
-
-    /// Rows a waiting wake should show: ones it already carries, plus ones nobody has.
-    fn rows_for_digest(
-        &self,
-        id: AgentId,
-        rows: &[PendingNotice],
-        message: MessageId,
-    ) -> Vec<PendingNotice> {
-        let inflight = self.notice_state.inflight_versions(id);
-        rows.iter()
-            .filter(|row| {
-                if version_inflight(row, &inflight) {
-                    return false;
-                }
-                match row.carried_by {
-                    Some(by) => by == message,
-                    None => true,
-                }
-            })
-            .cloned()
-            .collect()
-    }
-
-    async fn message_is_waiting(&self, agent: &Agent, message: MessageId) -> bool {
-        if agent.plugin == EXTERNAL_PLUGIN {
-            return self.external_has(agent.id, message).await;
-        }
-        self.live
-            .lock()
-            .await
-            .get(&agent.id)
-            .is_some_and(|live| live.inbox.is_waiting(message))
-    }
-
-    /// The wake left the queue without being read. Its rows stay, and this counts as one
-    /// failed automatic wake so a dead session cannot be woken every second.
-    async fn release_withdrawn(&self, agent: &Agent, message: MessageId) {
-        self.notice_state.clear_digest_if(agent.id, message);
-        if let Err(err) = self.store().settle_carried_notices(message, false).await {
-            tracing::warn!(agent = %agent.name, error = %err, "cannot release notices from a withdrawn wake");
-        }
-    }
-
-    /// Writes the pending notices into the waiting wake, or queues a new one when it is time.
-    /// Caller holds [`NoticeState::gate`].
-    async fn sync_digest(&self, agent: &Agent, rows: &[PendingNotice]) -> Result<(), CoreError> {
-        let mut rows = rows.to_vec();
-        if let Some(message) = self.notice_state.digest_message(agent.id) {
-            let active = self.rows_for_digest(agent.id, &rows, message);
-            if active.is_empty() {
-                let held = self.notice_state.is_inflight(message)
-                    || self.message_is_waiting(agent, message).await;
-                if held {
-                    return Ok(());
-                }
-                self.release_withdrawn(agent, message).await;
-            } else if self.update_waiting(agent, message, &active).await? {
-                return Ok(());
-            }
-            rows = self.store().list_pending_notices(Some(agent.id)).await?;
-        }
-        let active = self.free_rows(agent.id, &rows);
-        if active.is_empty() || !self.should_wake(agent.id, &active) {
-            return Ok(());
-        }
-        self.queue_wake(agent, &active).await
-    }
-
-    async fn update_waiting(
-        &self,
-        agent: &Agent,
-        message: MessageId,
-        rows: &[PendingNotice],
-    ) -> Result<bool, CoreError> {
-        if !self.message_is_waiting(agent, message).await {
-            // The turn already has this message. New rows stay free so the caller can
-            // queue them on their own; this one is not a withdrawn wake.
-            if self.notice_state.is_inflight(message) {
-                return Ok(false);
-            }
-            self.release_withdrawn(agent, message).await;
-            return Ok(false);
-        }
-        let versions: Vec<(String, DateTime<Utc>)> = rows
-            .iter()
-            .map(|row| (row.topic.clone(), row.updated_at))
-            .collect();
-        if self.notice_state.digest_versions(agent.id) == versions {
-            self.store()
-                .mark_notices_carried(agent.id, &versions, message)
-                .await?;
-            self.publish_carried(agent.id, message, rows).await;
-            return Ok(true);
-        }
-        let (text, _) = compose_notices(rows);
-        if agent.plugin == EXTERNAL_PLUGIN {
-            let mut queues = self.external.lock().await;
-            let Some(queue) = queues.get_mut(&agent.id) else {
-                drop(queues);
-                self.release_withdrawn(agent, message).await;
-                return Ok(false);
-            };
-            let Some((_, _, body)) = queue.iter_mut().find(|(id, _, _)| *id == message) else {
-                drop(queues);
-                self.release_withdrawn(agent, message).await;
-                return Ok(false);
-            };
-            *body = text.clone();
-            self.notice_state
-                .set_digest(agent.id, message, versions.clone());
-            drop(queues);
-            self.store()
-                .mark_notices_carried(agent.id, &versions, message)
-                .await?;
-            self.publish_carried(agent.id, message, rows).await;
-            publish(
-                &self.bus,
-                EventKind::AgentInputUpdated {
-                    id: agent.id,
-                    message_id: message,
-                    text,
-                },
-            )
-            .await;
-            return Ok(true);
-        }
-        let live = self.live.lock().await.get(&agent.id).cloned();
-        let Some(live) = live else {
-            self.release_withdrawn(agent, message).await;
-            return Ok(false);
-        };
-        let updated = {
-            let _turn = self.notice_state.turn.lock().unwrap();
-            if !live.inbox.is_waiting(message) {
-                false
-            } else {
-                live.inbox.update(message, &text);
-                self.notice_state
-                    .set_digest(agent.id, message, versions.clone());
-                true
-            }
-        };
-        if !updated {
-            if self.notice_state.is_inflight(message) {
-                return Ok(false);
-            }
-            self.release_withdrawn(agent, message).await;
-            return Ok(false);
-        }
-        self.store()
-            .mark_notices_carried(agent.id, &versions, message)
-            .await?;
-        self.publish_carried(agent.id, message, rows).await;
-        publish(
-            &self.bus,
-            EventKind::AgentInputUpdated {
-                id: agent.id,
-                message_id: message,
-                text,
-            },
-        )
-        .await;
-        Ok(true)
-    }
-
-    async fn queue_wake(&self, agent: &Agent, rows: &[PendingNotice]) -> Result<(), CoreError> {
-        let (text, _) = compose_notices(rows);
-        let versions: Vec<(String, DateTime<Utc>)> = rows
-            .iter()
-            .map(|row| (row.topic.clone(), row.updated_at))
-            .collect();
-        let message = MessageId::new();
-        // Record the digest before the message can be popped, so the turn marks these
-        // versions in flight instead of waking them again.
-        self.notice_state
-            .set_digest(agent.id, message, versions.clone());
-        if let Err(err) = self
-            .store()
-            .mark_notices_carried(agent.id, &versions, message)
-            .await
-        {
-            self.notice_state.clear_digest_if(agent.id, message);
-            return Err(err);
-        }
-        let envelope = Envelope {
-            id: message,
-            from: MessageSource::Notice,
-            text,
-            reply_to: None,
-            attachments: Vec::new(),
-            session_refs: Vec::new(),
-            session_context: None,
-        };
-        if let Err(err) = self
-            .deliver(&AgentKey::Id(agent.id), envelope, false, None, None)
-            .await
-        {
-            if let Err(release) = self.store().settle_carried_notices(message, false).await {
-                tracing::warn!(agent = %agent.name, error = %release, "cannot release notices after a failed wake");
-            }
-            self.notice_state.clear_digest_if(agent.id, message);
-            return Err(err);
-        }
-        // Published after the delivery, so a wake that failed to deliver leaves no record for
-        // round accounting (its notices were released above).
-        self.publish_carried(agent.id, message, rows).await;
-        Ok(())
-    }
-
-    async fn withdraw_waiting_digest(
-        &self,
-        id: AgentId,
-        inbox: Option<&Inbox>,
-    ) -> Option<MessageId> {
-        let message = self.notice_state.digest_message(id)?;
-        if let Some(inbox) = inbox {
-            let _turn = self.notice_state.turn.lock().unwrap();
-            if inbox.is_waiting(message) && inbox.withdraw(message) {
-                self.notice_state.clear_digest_if(id, message);
-                return Some(message);
-            }
-            return None;
-        }
-        let mut queues = self.external.lock().await;
-        let queue = queues.get_mut(&id)?;
-        let index = queue.iter().position(|(m, _, _)| *m == message)?;
-        queue.remove(index);
-        drop(queues);
-        self.notice_state.clear_digest_if(id, message);
-        Some(message)
-    }
-
-    async fn external_has(&self, id: AgentId, message: MessageId) -> bool {
-        self.external
-            .lock()
-            .await
-            .get(&id)
-            .is_some_and(|queue| queue.iter().any(|(m, _, _)| *m == message))
-    }
-
-    async fn with_notices(&self, agent: AgentId, text: String) -> String {
-        match self.notices.lock().await.remove(&agent) {
-            Some(notes) => {
-                let notes: Vec<String> = notes.into_values().collect();
-                format!("{}\n\n{text}", notes.join("\n"))
-            }
-            None => text,
-        }
-    }
-
     /// Takes back a message that is still waiting for its turn.
     pub async fn withdraw(&self, key: &AgentKey, message_id: MessageId) -> Result<(), CoreError> {
         let agent = self.store().get_agent(key).await?;
-        let withdrawn = match self.live.lock().await.get(&agent.id) {
-            Some(live) => live.inbox.withdraw(message_id),
-            None => false,
+        let _gate = self.notice_state.gate(agent.id).await;
+        let live = self.live.lock().await.get(&agent.id).cloned();
+        let queue = match live {
+            Some(live) => Some(live.inbox.clone()),
+            None => self.carried.lock().await.get(&agent.id).cloned(),
         };
-        if !withdrawn {
-            return Err(CoreError::Conflict(
-                "the message is not waiting: it already started, or is unknown".into(),
-            ));
-        }
-        if let Err(err) = self.store().settle_carried_notices(message_id, false).await {
-            tracing::warn!(%message_id, error = %err, "cannot release notices a withdrawn message carried");
-        }
-        self.notice_state.clear_digest_if(agent.id, message_id);
-        publish(
-            &self.bus,
-            EventKind::AgentInputWithdrawn {
-                id: agent.id,
-                message_id,
-            },
-        )
-        .await;
+        let Some(queue) = queue else {
+            return Err(CoreError::Conflict("the message is not waiting".into()));
+        };
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let _gate = _gate;
+            let _admit = queue.admit.lock().await;
+            if !queue.is_waiting(message_id) {
+                return Err(CoreError::Conflict(
+                    "the message is not waiting: it already started, or is unknown".into(),
+                ));
+            }
+            runtime
+                .bus
+                .publish(EventKind::AgentInputWithdrawn {
+                    id: agent.id,
+                    message_id,
+                })
+                .await?;
+            queue.withdraw(message_id);
+            runtime.notice_state.clear_digest_if(agent.id, message_id);
+            runtime
+                .store()
+                .settle_carried_notices(message_id, false)
+                .await
+        })
+        .await
+        .map_err(|e| CoreError::OutcomeUnknown(e.to_string()))??;
         self.announce_delivery(agent.id).await;
         Ok(())
+    }
+
+    async fn interrupt_turn(live: &Live, target: Option<MessageId>) -> Result<(), CoreError> {
+        let _guard = live.inbox.interrupt.lock().await;
+        if *live.inbox.running.lock().unwrap() != target {
+            return Ok(());
+        }
+        live.inbox.cancelled.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(15), live.session.interrupt())
+            .await
+            .map_err(|_| CoreError::OutcomeUnknown("interrupt not acknowledged".into()))?
     }
 
     pub async fn cancel(&self, key: &AgentKey) -> Result<(), CoreError> {
         let agent = self.store().get_agent(key).await?;
         let live = self.live.lock().await.get(&agent.id).cloned();
         match live {
-            Some(live) => live.session.interrupt().await,
+            Some(live) => {
+                let target = *live.inbox.running.lock().unwrap();
+                Self::interrupt_turn(&live, target).await
+            }
             None => Err(CoreError::Conflict(format!(
                 "agent {} is not running",
                 agent.name
@@ -2888,6 +2389,39 @@ impl Runtime {
         .map_err(|err| CoreError::Agent(format!("compaction stopped: {err}")))?
     }
 
+    async fn model_levels(
+        &self,
+        agent: &Agent,
+        driver: &dyn crossagents_core::Driver,
+    ) -> Result<Option<Vec<String>>, CoreError> {
+        let Some(model) = agent.model.as_deref().filter(|m| !m.is_empty()) else {
+            return Ok(None);
+        };
+        if driver.kind().is_acp() {
+            return Ok(None);
+        }
+        let scoped = if is_remote_agent(agent) {
+            let nodes = self.remote_nodes.as_ref().expect("resolved remote driver");
+            nodes
+                .account_models(
+                    agent.node.as_deref().unwrap(),
+                    &agent.plugin,
+                    crate::accounts::account_of(agent).as_deref(),
+                )
+                .await?
+        } else if let Some(setup) = &self.setup {
+            setup.account_models(agent).await?
+        } else {
+            None
+        };
+        crate::models::ModelCatalog {
+            agent,
+            login: scoped.as_deref(),
+            pinned: self.plugins.models_pinned(&agent.plugin) && !is_remote_agent(agent),
+        }
+        .levels(model, Some(driver))
+    }
+
     /// Changes the agent's model and, when `effort` is given, its reasoning effort (empty:
     /// the model's default; kept in `config.effort`, which drivers read at launch). A running
     /// session switches from its next turn when the driver can; otherwise both apply when the
@@ -2898,31 +2432,23 @@ impl Runtime {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<Agent, CoreError> {
-        let mut agent = self.store().get_agent(key).await?;
+        let id = self.store().get_agent(key).await?.id;
+        let unit = self.unit(id).await;
+        let mut stop = unit.stop.subscribe();
+        let _guard = unit.lifecycle.lock().await;
+        let mut agent = self.store().get_agent(&AgentKey::Id(id)).await?;
         let (from_model, from_effort) = (agent.model.clone(), effort_of(&agent));
-        self.store()
-            .update_agent_model(agent.id, model.as_deref())
-            .await?;
         agent.model = model;
         let mut effort = effort;
-        if let Some(model_id) = agent.model.as_deref()
+        if let Ok(resolved) = self.resolve_driver(&agent).await
+            && let Some(allowed) = self.model_levels(&agent, resolved.driver.as_ref()).await?
             && let Some(target) = effort
                 .as_deref()
                 .or(from_effort.as_deref())
                 .filter(|s| !s.is_empty())
-            && let Ok(resolved) = self.resolve_driver(&agent).await
+            && !allowed.iter().any(|a| a.eq_ignore_ascii_case(target))
         {
-            let levels = match &self.setup {
-                Some(setup) if !is_remote_agent(&agent) && !resolved.driver.kind().is_acp() => {
-                    setup.model_efforts(&agent, model_id).await
-                }
-                _ => None,
-            };
-            if let Some(allowed) = levels.or_else(|| resolved.driver.model_efforts(model_id))
-                && !allowed.iter().any(|a| a.eq_ignore_ascii_case(target))
-            {
-                effort = Some(String::new());
-            }
+            effort = Some(String::new());
         }
         if let Some(effort) = &effort {
             if !agent.config.is_object() {
@@ -2934,22 +2460,51 @@ impl Runtime {
             } else {
                 config.insert("effort".into(), effort.clone().into());
             }
-            self.store()
-                .update_agent_config(agent.id, &agent.config)
-                .await?;
         }
-        let live = self.live.lock().await.get(&agent.id).cloned();
-        if let Some(live) = live
-            && (agent.model.is_some() || effort.is_some())
-        {
-            match live
-                .session
-                .set_model(agent.model.as_deref(), effort.as_deref())
-                .await
-            {
-                Ok(()) | Err(CoreError::Unsupported(_)) => {}
-                Err(err) => return Err(err),
+        let live = self.live.lock().await.get(&id).cloned();
+        let mut switched = None;
+        if let Some(live) = &live {
+            // Only Codex needs an explicit model to undo the thread's sticky override.
+            // Other protocols retain their existing None/effort semantics.
+            let reset = agent.model.is_none()
+                && self.driver_kind(&agent).await
+                    == Some(crossagents_core::DriverKind::CODEX_NATIVE);
+            let target = agent.model.as_deref().or(reset.then_some(""));
+            if target.is_some() || effort.is_some() {
+                let switched_result = tokio::select! {
+                    biased;
+                    _=stop.changed()=>return Err(CoreError::Conflict("model switch cancelled".into())),
+                    result=live.session.set_model(target, effort.as_deref())=>result
+                };
+                match switched_result {
+                    Ok(()) => switched = Some(&live.session),
+                    Err(CoreError::Unsupported(_)) => {}
+                    Err(err) => return Err(err),
+                }
             }
+        }
+        if let Err(err) = self
+            .store()
+            .update_agent_model_settings(
+                id,
+                agent.model.as_deref(),
+                effort.as_ref().map(|_| &agent.config),
+            )
+            .await
+        {
+            if let Some(session) = switched
+                && let Err(rollback) = session
+                    .set_model(
+                        Some(from_model.as_deref().unwrap_or_default()),
+                        effort
+                            .as_ref()
+                            .map(|_| from_effort.as_deref().unwrap_or_default()),
+                    )
+                    .await
+            {
+                tracing::error!(%id, %rollback, "could not restore the previous live model");
+            }
+            return Err(err);
         }
         publish(
             &self.bus,
@@ -2983,8 +2538,32 @@ impl Runtime {
     /// that started and ended). A notice wake included here is consumed, so a restart
     /// does not deliver it again.
     pub async fn take_external(&self, id: AgentId) -> Vec<Waiting> {
-        let _gate = self.notice_state.gate.lock().await;
-        let messages = self.external.lock().await.remove(&id).unwrap_or_default();
+        let _gate = self.notice_state.gate(id).await;
+        let mut messages = Vec::new();
+        loop {
+            let Some(next) = self
+                .external
+                .lock()
+                .await
+                .get(&id)
+                .and_then(|q| q.first().cloned())
+            else {
+                break;
+            };
+            if let Err(e) = self
+                .bus
+                .publish(EventKind::AgentTurnStarted {
+                    id,
+                    message_id: next.0,
+                })
+                .await
+            {
+                tracing::error!(%id, %e, "external handoff not committed");
+                break;
+            }
+            self.external.lock().await.get_mut(&id).unwrap().remove(0);
+            messages.push(next);
+        }
         for (message_id, _, _) in &messages {
             self.notice_state.clear_digest_if(id, *message_id);
             if let Err(err) = self.store().settle_carried_notices(*message_id, true).await {
@@ -2993,14 +2572,6 @@ impl Runtime {
         }
         drop(_gate);
         for (message_id, _, _) in &messages {
-            publish(
-                &self.bus,
-                EventKind::AgentTurnStarted {
-                    id,
-                    message_id: *message_id,
-                },
-            )
-            .await;
             publish(
                 &self.bus,
                 EventKind::AgentTurnCompleted {
@@ -3094,7 +2665,10 @@ impl Runtime {
     pub async fn archive(&self, key: &AgentKey, archived: bool) -> Result<Agent, CoreError> {
         let root = self.store().get_agent(key).await?;
         // Archived or restored now: nothing is left to do once its turn ends.
-        self.archiving.lock().await.remove(&root.id);
+        self.unit(root.id)
+            .await
+            .archiving
+            .swap(false, Ordering::AcqRel);
         let mut ids = vec![root.id];
         let all = self.store().list_agents().await?;
         let mut i = 0;
@@ -3263,9 +2837,11 @@ impl Runtime {
     /// Stops the agent's session. Stopping a stopped agent is fine.
     pub async fn stop(&self, key: &AgentKey) -> Result<(), CoreError> {
         let agent = self.store().get_agent(key).await?;
+        self.unit(agent.id).await.stop.send_replace(());
+        let gate = self.notice_state.gate(agent.id).await;
         let lock = self.agent_lock(agent.id).await;
         let _guard = lock.lock().await;
-        // Nothing can repeat a send to a session that is gone.
+        // Drop the session cache.
         self.clients.lock().await.forget(agent.id);
         // A renewed session that never opened goes with it, its waiting messages withdrawn.
         self.withdraw_carried(agent.id).await;
@@ -3275,6 +2851,7 @@ impl Runtime {
             return Ok(());
         };
         self.withdraw_waiting(agent.id, &live).await;
+        drop(gate);
         let _ = live.session.interrupt().await;
         live.session.shutdown().await;
         let _ = live.control.send(Control::Stopped);
@@ -3434,112 +3011,6 @@ async fn set_status(bus: &EventBus, id: AgentId, to: AgentStatus) {
     publish(bus, EventKind::AgentStatusChanged { id, from, to }).await;
 }
 
-/// Runs one prompt at a time from the inbox. With `diff_dir` (drivers without
-/// `structured_diff`), snapshots that directory around each turn to tell what it changed.
-async fn run_turns(
-    session: Arc<dyn DriverSession>,
-    inbox: Arc<Inbox>,
-    control: mpsc::UnboundedSender<Control>,
-    diff_dir: Option<PathBuf>,
-    adopted: Option<MessageId>,
-    notices: Arc<NoticeState>,
-    store: Arc<dyn Store>,
-) {
-    // The turn a previous hub started goes on in the process taken over; it ends first.
-    if let Some(message_id) = adopted {
-        let result = match session.adopted_turn().await {
-            Some(result) => result
-                .map(|outcome| outcome.stop_reason)
-                .map_err(|e| e.to_string()),
-            None => Ok(StopReason::Interrupted),
-        };
-        let ended = matches!(&result, Ok(StopReason::EndTurn));
-        notices.settle(store.as_ref(), message_id, ended).await;
-        inbox.finish_turn();
-        if !report_turn(&control, message_id, result, None).await {
-            return;
-        }
-    }
-    while let Some((message_id, prompt)) = next_turn(&inbox, &notices).await {
-        // Before the turn is announced: an interrupt that follows the announcement must find
-        // the prompt already running.
-        let base = match &diff_dir {
-            Some(dir) => crate::snapshot::take(dir).await,
-            None => None,
-        };
-        let _ = control.send(Control::TurnStarted(message_id));
-        let result = session
-            .prompt_with(&prompt)
-            .await
-            .map(|outcome| outcome.stop_reason)
-            .map_err(|e| e.to_string());
-        let diff = match (&diff_dir, base) {
-            (Some(dir), Some(base)) => match crate::snapshot::take(dir).await {
-                Some(head) => crate::snapshot::diff(dir, &base, &head).await,
-                None => None,
-            },
-            _ => None,
-        };
-        // Deleted only when the turn ends on its own. A failure or interrupt keeps the
-        // rows and counts one failed automatic wake.
-        let ended = matches!(&result, Ok(StopReason::EndTurn));
-        notices.settle(store.as_ref(), message_id, ended).await;
-        inbox.finish_turn();
-        if !report_turn(&control, message_id, result, diff).await {
-            return;
-        }
-    }
-}
-
-/// Hands a finished turn to the forwarder and waits until it has published it; `false`
-/// when the forwarder is gone (so is the session).
-///
-/// The next prompt must not reach the session before this: the forwarder would still be
-/// reading the last turn's output, and the transcript would file it under the new turn.
-async fn report_turn(
-    control: &mpsc::UnboundedSender<Control>,
-    message_id: MessageId,
-    result: Result<StopReason, String>,
-    diff: Option<String>,
-) -> bool {
-    let (done, published) = tokio::sync::oneshot::channel();
-    if control
-        .send(Control::TurnFinished(message_id, result, diff, done))
-        .is_err()
-    {
-        return false;
-    }
-    published.await.is_ok()
-}
-
-/// The next inbox message, marking its notice versions in flight in the same critical
-/// section as the pop so a flush cannot queue them a second time.
-async fn next_turn(inbox: &Inbox, notices: &NoticeState) -> Option<(MessageId, Prompt)> {
-    loop {
-        enum Step {
-            Closed,
-            Wait,
-            Ready((MessageId, Prompt)),
-        }
-        let step = {
-            let _turn = notices.turn.lock().unwrap();
-            if let Some(message) = inbox.pop_turn() {
-                notices.mark_inflight(message.0);
-                Step::Ready(message)
-            } else if inbox.is_closed() {
-                Step::Closed
-            } else {
-                Step::Wait
-            }
-        };
-        match step {
-            Step::Closed => return None,
-            Step::Ready(message) => return Some(message),
-            Step::Wait => inbox.wait_for_message().await,
-        }
-    }
-}
-
 /// Error phrases that specifically indicate a model is unavailable, not a temporary failure.
 fn unavailable_model_error(error: &str) -> bool {
     const PHRASES: &[&str] = &[
@@ -3610,15 +3081,17 @@ async fn forward_events(
     id: AgentId,
     mut events: mpsc::UnboundedReceiver<SessionEvent>,
     mut control: mpsc::UnboundedReceiver<Control>,
+    unit: Arc<AgentUnit>,
+    mut running: Option<MessageId>,
     live: LiveMap,
     generation: u64,
     mut rules: StreamRules,
+    notices: Arc<NoticeState>,
     mut witness: Option<crate::cli_runs::Witness>,
 ) {
     let mut out = Coalescer::default();
     let mut tick = tokio::time::interval(FLUSH_INTERVAL);
     let mut events_open = true;
-    let mut running = None;
     let mut turn_agent = bus.store().get_agent(&AgentKey::Id(id)).await.ok();
     let mut turn_error: Option<String> = None;
     loop {
@@ -3627,10 +3100,13 @@ async fn forward_events(
             // be out, and its output must be read after the announcement, not before.
             event = events.recv(), if events_open && control.is_empty() => match event {
                 Some(event) => {
+                    let _exit_gate=if matches!(event.kind,SessionEventKind::Exited{..}){Some(notices.gate(id).await)}else{None};
+                    let _callback=unit.callbacks.lock().await;
+                    if live.lock().await.get(&id).is_some_and(|l|l.generation!=generation){return;}
                     if let Some(witness) = witness.as_mut() { witness.observe(&event); }
                     if let SessionEventKind::Error { message } | SessionEventKind::Exited { message, .. } = &event.kind && unavailable_model_error(message) { turn_error = Some(message.clone()); }
                     let reason = if matches!(&event.kind, SessionEventKind::Exited { cause: Some(crossagents_core::ExitCause::Killed), .. }) { StopReason::Cancelled } else { StopReason::Error };
-                    if handle_session_event(&bus, id, event, &mut out, &live, generation, &mut rules).await {
+                    if handle_session_event(&bus, id, event, &mut out, &live, generation, &mut rules, &notices).await {
                         if let Some(message_id) = running.take() {
                             learn_model_result(&bus, turn_agent.as_ref(), reason, turn_error.as_deref()).await;
                             publish(&bus, EventKind::AgentTurnCompleted { id, message_id, stop_reason: reason }).await;
@@ -3641,16 +3117,20 @@ async fn forward_events(
                 None => events_open = false,
             },
             ctl = control.recv() => {
+                if live.lock().await.get(&id).is_some_and(|l| l.generation != generation) {return;}
                 // Everything the session emitted before this point is already queued. Not
                 // so for a turn being announced: its prompt is out already, so what waits
                 // here may be its own output, and reading it now would file it under the
                 // turn before.
                 if !matches!(ctl, Some(Control::TurnStarted(..))) {
                     while let Ok(event) = events.try_recv() {
+                        let _exit_gate=if matches!(event.kind,SessionEventKind::Exited{..}){Some(notices.gate(id).await)}else{None};
+                        let _callback=unit.callbacks.lock().await;
+                        if live.lock().await.get(&id).is_some_and(|l|l.generation!=generation){return;}
                         if let Some(witness) = witness.as_mut() { witness.observe(&event); }
                         if let SessionEventKind::Error { message } | SessionEventKind::Exited { message, .. } = &event.kind && unavailable_model_error(message) { turn_error = Some(message.clone()); }
                         let reason = if matches!(&event.kind, SessionEventKind::Exited { cause: Some(crossagents_core::ExitCause::Killed), .. }) { StopReason::Cancelled } else { StopReason::Error };
-                        if handle_session_event(&bus, id, event, &mut out, &live, generation, &mut rules).await {
+                        if handle_session_event(&bus, id, event, &mut out, &live, generation, &mut rules, &notices).await {
                             if let Some(message_id) = running.take() {
                                 learn_model_result(&bus, turn_agent.as_ref(), reason, turn_error.as_deref()).await;
                                 publish(&bus, EventKind::AgentTurnCompleted { id, message_id, stop_reason: reason }).await;
@@ -3659,14 +3139,22 @@ async fn forward_events(
                         }
                     }
                 }
+                let _callback=unit.callbacks.lock().await;
+                if live.lock().await.get(&id).is_some_and(|l|l.generation!=generation){return;}
                 out.flush(&bus, id).await;
                 match ctl {
-                    Some(Control::TurnStarted(message_id)) => {
+                    Some(Control::TurnStarted(message_id, commit)) => {
+                        if !live.lock().await.get(&id).is_some_and(|l| l.generation == generation) {return;}
+                        if let Err(e) = bus.publish(EventKind::AgentTurnStarted { id, message_id }).await {
+                            let _ = commit.send(Err(format!("dispatch rejected before execution: {e}")));
+                            continue;
+                        }
+                        let _ = commit.send(Ok(()));
                         running = Some(message_id);
                         turn_agent = bus.store().get_agent(&AgentKey::Id(id)).await.ok();
                         rules.turn_started();
                         set_status(&bus, id, AgentStatus::Running).await;
-                        publish(&bus, EventKind::AgentTurnStarted { id, message_id }).await;
+
                         announce_inbox(&bus, id, &live, generation).await;
                     }
                     Some(Control::Compacted) => rules.compacted(),
@@ -3731,7 +3219,10 @@ async fn forward_events(
                     Some(Control::Detached) => return,
                 }
             },
-            _ = tick.tick() => out.flush(&bus, id).await,
+            _ = tick.tick() => {
+                let _callback=unit.callbacks.lock().await;
+                if live.lock().await.get(&id).is_some_and(|l| l.generation == generation) {out.flush(&bus,id).await}
+            },
         }
     }
 }
@@ -3745,7 +3236,16 @@ async fn handle_session_event(
     live: &LiveMap,
     generation: u64,
     rules: &mut StreamRules,
+    notices: &NoticeState,
 ) -> bool {
+    if !live
+        .lock()
+        .await
+        .get(&id)
+        .is_some_and(|l| l.generation == generation)
+    {
+        return false;
+    }
     let SessionEvent { kind: event, .. } = event;
     match event {
         SessionEventKind::Output { stream, text } => {
@@ -3877,6 +3377,9 @@ async fn handle_session_event(
                 _ => None,
             };
             drop(map);
+            if gone.is_none() {
+                return true;
+            }
             if let Some(gone) = gone {
                 let waiting: Vec<MessageId> = gone
                     .inbox
@@ -3887,6 +3390,7 @@ async fn handle_session_event(
                     .map(|(m, _)| m)
                     .collect();
                 for message_id in waiting {
+                    notices.clear_digest_if(id, message_id);
                     // A person's message carries notices without being the digest. The
                     // process is gone, so the turn will not finish and release them.
                     if let Err(err) = bus.store().settle_carried_notices(message_id, false).await {
@@ -3943,7 +3447,8 @@ async fn inject(
     if injections.is_empty() {
         return;
     }
-    let Some(live) = live
+    let sessions = live;
+    let Some(live) = sessions
         .lock()
         .await
         .get(&id)
@@ -3963,7 +3468,19 @@ async fn inject(
                 text: injection.text.clone(),
                 attachments: Vec::new(),
             };
-            if live.session.steer(message_id, &prompt).await.is_ok() {
+            let result = live.session.steer(message_id, &prompt).await;
+            if !sessions
+                .lock()
+                .await
+                .get(&id)
+                .is_some_and(|l| l.generation == generation)
+            {
+                return;
+            }
+            if matches!(result, Err(CoreError::OutcomeUnknown(_))) {
+                continue;
+            }
+            if result.is_ok() {
                 tracing::debug!(rule = %injection.rule, "stream rule steered into the turn");
                 publish(
                     &bus,
@@ -3995,26 +3512,24 @@ async fn inject(
     if live.inbox.is_running() {
         let _ = live.session.interrupt().await;
     }
-    live.inbox.push(
-        (
-            message_id,
-            Prompt {
-                text: text.clone(),
-                attachments: Vec::new(),
-            },
-        ),
-        true,
-    );
+    let _admit = live.inbox.admit.lock().await;
+    if !sessions
+        .lock()
+        .await
+        .get(&id)
+        .is_some_and(|l| l.generation == generation)
+    {
+        return;
+    }
     tracing::debug!(
         rules = queued.len(),
         "stream rules interrupt the turn and run next"
     );
-    publish(
-        &bus,
-        EventKind::AgentInput {
+    if let Err(err) = bus
+        .publish(EventKind::AgentInput {
             id,
             message_id,
-            text,
+            text: text.clone(),
             queued: true,
             from: Some(MessageSource::Notice),
             reply_to: None,
@@ -4024,9 +3539,22 @@ async fn inject(
             session_refs: Vec::new(),
             notices: Vec::new(),
             queued_reason: Some(QueuedReason::TurnRunning),
-        },
-    )
-    .await;
+        })
+        .await
+    {
+        tracing::warn!(%err,"cannot queue stream rule");
+        return;
+    }
+    live.inbox.push(
+        (
+            message_id,
+            Prompt {
+                text,
+                attachments: Vec::new(),
+            },
+        ),
+        true,
+    );
     // What waits changed: say the new state with it.
     publish(
         &bus,
@@ -4036,214 +3564,6 @@ async fn inject(
         },
     )
     .await;
-}
-
-/// The notice versions the store keeps carried: topic and last update, per row.
-fn versions_of(rows: &[PendingNotice]) -> Vec<(String, DateTime<Utc>)> {
-    rows.iter()
-        .map(|row| (row.topic.clone(), row.updated_at))
-        .collect()
-}
-
-/// Notices carried with a person's message.
-struct Carried {
-    /// A wake message that was still waiting and was taken out of the queue.
-    withdrawn: Option<MessageId>,
-    text: String,
-    /// The lines themselves, without the class mark, for the input event.
-    lines: Vec<String>,
-    /// The rows the message carries, for the store (marked carried) and `notice.carried`.
-    rows: Vec<PendingNotice>,
-}
-
-/// The wake message queued for an agent, and which notice versions it contains.
-struct Digest {
-    message: MessageId,
-    versions: Vec<(String, DateTime<Utc>)>,
-}
-
-/// Notices sent and not yet acknowledged, by message: who they are for and the versions held.
-type Inflight = HashMap<MessageId, (AgentId, Vec<(String, DateTime<Utc>)>)>;
-
-/// Quiet interval and maximum wait for batch notices. Defaults are 60s and 180s;
-/// `[hub] notice_batch_quiet_secs` and `notice_batch_max_secs` override them.
-struct NoticeState {
-    gate: Mutex<()>,
-    /// Held across popping a turn and updating a wake that is still waiting.
-    turn: std::sync::Mutex<()>,
-    digests: std::sync::Mutex<HashMap<AgentId, Digest>>,
-    inflight: std::sync::Mutex<Inflight>,
-    quiet_ms: AtomicU64,
-    max_ms: AtomicU64,
-}
-
-impl NoticeState {
-    fn new() -> Self {
-        Self {
-            gate: Mutex::new(()),
-            turn: std::sync::Mutex::new(()),
-            digests: std::sync::Mutex::new(HashMap::new()),
-            inflight: std::sync::Mutex::new(HashMap::new()),
-            quiet_ms: AtomicU64::new(60_000),
-            max_ms: AtomicU64::new(180_000),
-        }
-    }
-
-    fn quiet(&self) -> Duration {
-        Duration::from_millis(self.quiet_ms.load(Ordering::Relaxed))
-    }
-
-    fn max_wait(&self) -> Duration {
-        Duration::from_millis(self.max_ms.load(Ordering::Relaxed))
-    }
-
-    fn digest_message(&self, agent: AgentId) -> Option<MessageId> {
-        self.digests.lock().unwrap().get(&agent).map(|d| d.message)
-    }
-
-    fn digest_versions(&self, agent: AgentId) -> Vec<(String, DateTime<Utc>)> {
-        self.digests
-            .lock()
-            .unwrap()
-            .get(&agent)
-            .map(|d| d.versions.clone())
-            .unwrap_or_default()
-    }
-
-    fn set_digest(
-        &self,
-        agent: AgentId,
-        message: MessageId,
-        versions: Vec<(String, DateTime<Utc>)>,
-    ) {
-        self.digests
-            .lock()
-            .unwrap()
-            .insert(agent, Digest { message, versions });
-    }
-
-    fn clear_digest_if(&self, agent: AgentId, message: MessageId) {
-        let mut digests = self.digests.lock().unwrap();
-        if digests.get(&agent).is_some_and(|d| d.message == message) {
-            digests.remove(&agent);
-        }
-    }
-
-    fn inflight_versions(&self, agent: AgentId) -> Vec<(String, DateTime<Utc>)> {
-        self.inflight
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|(id, _)| *id == agent)
-            .flat_map(|(_, versions)| versions.clone())
-            .collect()
-    }
-
-    fn is_inflight(&self, message: MessageId) -> bool {
-        self.inflight.lock().unwrap().contains_key(&message)
-    }
-
-    /// The wake `message` has started. Its versions are excluded from the next wake until
-    /// [`Self::settle`] drops or releases them.
-    fn mark_inflight(&self, message: MessageId) {
-        let found = self
-            .digests
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(_, digest)| digest.message == message)
-            .map(|(agent, digest)| (*agent, digest.versions.clone()));
-        if let Some((agent, versions)) = found {
-            self.inflight
-                .lock()
-                .unwrap()
-                .insert(message, (agent, versions));
-        }
-    }
-
-    /// `success`: the turn ended with [`StopReason::EndTurn`], so the versions it carried
-    /// are deleted. Otherwise they stay, the carry is cleared, and one failed automatic
-    /// wake is counted.
-    async fn settle(&self, store: &dyn Store, message: MessageId, success: bool) {
-        let _gate = self.gate.lock().await;
-        let removed = self.inflight.lock().unwrap().remove(&message);
-        if let Some((agent, _)) = removed {
-            self.clear_digest_if(agent, message);
-        } else {
-            let agent = self
-                .digests
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(_, digest)| digest.message == message)
-                .map(|(agent, _)| *agent);
-            if let Some(agent) = agent {
-                self.clear_digest_if(agent, message);
-            }
-        }
-        if let Err(err) = store.settle_carried_notices(message, success).await {
-            tracing::warn!(error = %err, "cannot settle notices a turn finished");
-        }
-    }
-}
-
-fn version_inflight(row: &PendingNotice, inflight: &[(String, DateTime<Utc>)]) -> bool {
-    inflight
-        .iter()
-        .any(|(topic, at)| topic == &row.topic && *at == row.updated_at)
-}
-
-fn batch_deadline(
-    first_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    quiet: Duration,
-    max_wait: Duration,
-) -> DateTime<Utc> {
-    let quiet_at = updated_at + ChronoDuration::from_std(quiet).unwrap_or(ChronoDuration::MAX);
-    let max_at = first_at + ChronoDuration::from_std(max_wait).unwrap_or(ChronoDuration::MAX);
-    quiet_at.min(max_at)
-}
-
-/// Actions first (unblock, decide, run done, batch), then silent changes. Each line is
-/// marked with its class.
-fn compose_notices(rows: &[PendingNotice]) -> (String, Vec<String>) {
-    let mut action: Vec<&PendingNotice> = rows.iter().filter(|row| row.class.is_action()).collect();
-    let mut silent: Vec<&PendingNotice> =
-        rows.iter().filter(|row| !row.class.is_action()).collect();
-    let by_time = |a: &&PendingNotice, b: &&PendingNotice| {
-        a.updated_at.cmp(&b.updated_at).then(a.topic.cmp(&b.topic))
-    };
-    action.sort_by(|a, b| {
-        a.class
-            .action_rank()
-            .cmp(&b.class.action_rank())
-            .then(by_time(a, b))
-    });
-    silent.sort_by(by_time);
-    let mut text = String::from("CrossAgents notices (things you asked to hear about):\n");
-    let mut lines = Vec::new();
-    if !action.is_empty() {
-        text.push_str("To handle:\n");
-        for row in action {
-            push_notice_line(&mut text, &mut lines, row);
-        }
-    }
-    if !silent.is_empty() {
-        text.push_str("Since last time:\n");
-        for row in silent {
-            push_notice_line(&mut text, &mut lines, row);
-        }
-    }
-    (text, lines)
-}
-
-fn push_notice_line(text: &mut String, lines: &mut Vec<String>, row: &PendingNotice) {
-    text.push_str("- [");
-    text.push_str(row.class.as_str());
-    text.push_str("] ");
-    text.push_str(&row.line);
-    text.push('\n');
-    lines.push(row.line.clone());
 }
 
 /// The first line of what was said (skipping the `Message from …:` header `agent_send`
@@ -4356,6 +3676,7 @@ fn tail(text: String, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossagents_core::DeliveryStore;
 
     fn queued(inbox: &Inbox) -> usize {
         inbox.waiting.lock().unwrap().len()
@@ -4482,7 +3803,7 @@ mod tests {
         );
         // A pending send is not dropped, even while finished ones overflow.
         let pending = MessageId::new();
-        log.pending(agent, pending, Arc::new(Notify::new()));
+        log.pending(agent, pending, tokio::sync::watch::channel(()).1);
         for _ in 0..8 {
             let id = MessageId::new();
             log.settle(agent, id, Settled::Delivery(&delivery(id)));
@@ -4891,6 +4212,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_notice_does_not_block_other_agents_or_polling() {
+        let (store, runtime, slow) = harness("slow").await;
+        let other = external("other");
+        store.insert_agent(&other).await.unwrap();
+        for agent in [&slow, &other] {
+            runtime
+                .notify(
+                    &AgentKey::Id(agent.id),
+                    "batch",
+                    "waiting",
+                    NoticeClass::Silent,
+                )
+                .await
+                .unwrap();
+        }
+        let gate = runtime.notice_state.gate(slow.id).await;
+        let runtime = Arc::new(runtime);
+        let poll = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.poll_notice_wakes().await.unwrap() }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            runtime
+                .notify(&AgentKey::Id(other.id), "wake", "now", NoticeClass::Decide)
+                .await
+                .unwrap();
+            assert_eq!(runtime.take_external(other.id).await.len(), 1);
+        })
+        .await
+        .expect("other agent waited for the slow gate");
+        assert!(!poll.is_finished());
+        drop(gate);
+        poll.await.unwrap();
+        assert!(runtime.take_external(other.id).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn one_agents_failed_delivery_does_not_block_another() {
         let (store, runtime, broken) = harness("broken").await;
         crossagents_store_sqlite::sqlx::query("UPDATE agents SET plugin = 'missing' WHERE id = ?1")
@@ -4970,7 +4328,7 @@ mod tests {
         }
         runtime
             .notice_state
-            .settle(store.as_ref(), first, false)
+            .settle(store.as_ref(), agent.id, first, false)
             .await;
         let rows = store.list_pending_notices(Some(agent.id)).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -4991,7 +4349,7 @@ mod tests {
         }
         runtime
             .notice_state
-            .settle(store.as_ref(), second, false)
+            .settle(store.as_ref(), agent.id, second, false)
             .await;
         runtime.poll_notice_wakes().await.unwrap();
         assert_eq!(
@@ -5230,6 +4588,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_releases_the_notices_of_waiting_messages() {
+        let (store, runtime, agent) = harness("stop-waiting").await;
+        let (_events, _session) = busy_agent(&store, &runtime, &agent).await;
+        person_carries_a_notice(&store, &runtime, &agent).await;
+        runtime.stop(&AgentKey::Id(agent.id)).await.unwrap();
+        carried_is_free(&store.list_pending_notices(Some(agent.id)).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn withdrawing_a_persons_message_releases_the_notices_it_carried() {
         let (store, runtime, agent) = harness("niel").await;
         let (_events, _session) = busy_agent(&store, &runtime, &agent).await;
@@ -5291,6 +4658,372 @@ mod tests {
         let wakes = notice_texts(&store.events_since(0, 40).await.unwrap());
         assert_eq!(wakes.len(), 1, "{wakes:?}");
         assert!(wakes[0].contains("[decide] choose"), "{}", wakes[0]);
+    }
+
+    #[tokio::test]
+    async fn restart_preserves_promotion_priority_and_owner_queue() {
+        let (store, runtime, agent) = harness("priority").await;
+        let key = AgentKey::Id(agent.id);
+        let (_events, _session) = busy_agent(&store, &runtime, &agent).await;
+        let mut input = Envelope::new(MessageSource::Human, "first".into());
+        input.session_context = Some("hidden".into());
+        let first = runtime.send_envelope(&key, input).await.unwrap();
+        let second = runtime
+            .send_now(&key, "second".into(), MessageSource::Human)
+            .await
+            .unwrap();
+        let third = runtime
+            .send_now(&key, "third".into(), MessageSource::Human)
+            .await
+            .unwrap();
+        runtime.promote(&key, first.message_id).await.unwrap();
+        let fresh = Runtime::new(
+            Arc::new(EventBus::new(store.clone())),
+            PluginRegistry::default(),
+        );
+        let work = fresh
+            .unfinished(0)
+            .await
+            .unwrap()
+            .remove(&agent.id)
+            .unwrap();
+        let (_events2, _session2) = busy_agent(&store, &fresh, &agent).await;
+        fresh.requeue(agent.id, work.waiting).await.unwrap();
+        let inbox = fresh.live.lock().await[&agent.id].inbox.clone();
+        assert_eq!(inbox.queue_state().1, Some(QueuedReason::OwnerQueueAhead));
+        let queue = inbox.waiting.lock().unwrap();
+        assert_eq!(
+            queue.iter().map(|m| m.0).collect::<Vec<_>>(),
+            [first.message_id, third.message_id, second.message_id]
+        );
+        assert_eq!(queue[0].1.text, "first\n\nhidden");
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_private_context_notices_and_original_receipt() {
+        let (store, runtime, agent) = harness("restart").await;
+        let key = AgentKey::Id(agent.id);
+        runtime
+            .notify(&key, "topic", "pending work", NoticeClass::Decide)
+            .await
+            .unwrap();
+        runtime
+            .tell_later(agent.id, "name", "private rename".into())
+            .await;
+        let mut input = Envelope::new(MessageSource::Human, "visible".into());
+        input.session_context = Some("private reference".into());
+        let client = MessageId::new();
+        let delivery = runtime
+            .send_envelope_from(&key, input, Some(client))
+            .await
+            .unwrap();
+        let expected = runtime.external.lock().await[&agent.id].clone();
+        assert_eq!(expected.len(), 1);
+        for hidden in ["private rename", "private reference", "pending work"] {
+            assert!(expected[0].2.contains(hidden));
+        }
+        let public = serde_json::to_string(&store.events_since(0, 100).await.unwrap()).unwrap();
+        assert!(!public.contains("private reference"));
+        assert!(!public.contains("private rename"));
+        drop(runtime);
+        let runtime = Arc::new(Runtime::new(
+            Arc::new(EventBus::new(store.clone())),
+            PluginRegistry::default(),
+        ));
+        assert_eq!(runtime.recover(Some(0)).await.unwrap().requeued, 1);
+        runtime.poll_notice_wakes().await.unwrap();
+        assert_eq!(runtime.take_external(agent.id).await, expected);
+        assert!(
+            store
+                .list_pending_notices(Some(agent.id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.waiting_prompt(delivery.message_id).await.unwrap(),
+            (None, 0)
+        );
+        let retry = runtime
+            .send_envelope_from(
+                &key,
+                Envelope::new(MessageSource::Human, "retry".into()),
+                Some(client),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry, delivery);
+        assert!(runtime.take_external(agent.id).await.is_empty());
+        assert!(
+            runtime.unfinished(0).await.unwrap()[&agent.id]
+                .waiting
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_client_claim_releases_waiters() {
+        let (_store, runtime, agent) = harness("cancelled").await;
+        let client = Some(MessageId::new());
+        let owner = runtime.claim_client(agent.id, client).await.unwrap();
+        let mut retry = Box::pin(runtime.claim_client(agent.id, client));
+        assert!(futures::poll!(&mut retry).is_pending());
+        drop(owner);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), retry)
+                .await
+                .unwrap()
+                .unwrap(),
+            ClientClaim::First(Some(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn offline_recovery_keeps_one_withdrawable_copy() {
+        let (store, runtime, agent) = harness("offline").await;
+        let id = agent.id;
+        let client = MessageId::new();
+        let key = AgentKey::Id(id);
+        let send = || Envelope::new(MessageSource::Human, "pending".into());
+        let original = runtime
+            .send_envelope_from(&key, send(), Some(client))
+            .await
+            .unwrap();
+        crossagents_store_sqlite::sqlx::query(
+            "UPDATE agents SET plugin='remote-test',node='mac' WHERE id=?",
+        )
+        .bind(id.to_string())
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let agent = store.get_agent(&key).await.unwrap();
+        let fresh = Arc::new(
+            Runtime::new(Arc::new(EventBus::new(store)), PluginRegistry::default())
+                .with_remote_nodes(Arc::new(crate::remote_nodes::RemoteNodes::new())),
+        );
+        let recovery = fresh.recover(Some(0)).await.unwrap();
+        assert_eq!(
+            (
+                recovery.planned,
+                recovery.waiting_for_node,
+                recovery.requeued
+            ),
+            (1, 1, 0)
+        );
+        fresh.node_ready("mac").await;
+        fresh.node_ready("mac").await;
+        assert_eq!(
+            fresh
+                .send_envelope_from(&key, send(), Some(client))
+                .await
+                .unwrap(),
+            original
+        );
+        assert_eq!(fresh.delivery_state(&agent).await.queued, 1);
+        fresh.withdraw(&key, original.message_id).await.unwrap();
+        assert_eq!(fresh.delivery_state(&agent).await.queued, 0);
+        assert!(fresh.unfinished(0).await.unwrap()[&id].waiting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn aborted_request_after_commit_still_hands_off_exactly_once() {
+        use crossagents_core::event::{Event, EventSink};
+        struct Pause(tokio::sync::Notify, tokio::sync::Notify);
+        #[async_trait]
+        impl EventSink for Pause {
+            async fn handle(&self, e: &Event) {
+                if matches!(e.kind, EventKind::AgentInput { .. }) {
+                    self.0.notify_one();
+                    self.1.notified().await;
+                }
+            }
+        }
+        let (store, _, agent) = harness("abort_send").await;
+        let sink = Arc::new(Pause(Default::default(), Default::default()));
+        let runtime = Arc::new(Runtime::new(
+            Arc::new(EventBus::new(store).with_sink(sink.clone())),
+            PluginRegistry::default(),
+        ));
+        let client = MessageId::new();
+        let id = agent.id;
+        let task = runtime.clone();
+        let send = tokio::spawn(async move {
+            task.send_envelope_from(
+                &AgentKey::Id(id),
+                Envelope::new(MessageSource::Human, "original".into()),
+                Some(client),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), sink.0.notified())
+            .await
+            .unwrap();
+        send.abort();
+        sink.1.notify_one();
+        let repeat = runtime
+            .send_envelope_from(
+                &AgentKey::Id(id),
+                Envelope::new(MessageSource::Human, "retry".into()),
+                Some(client),
+            )
+            .await
+            .unwrap();
+        let taken = runtime.take_external(id).await;
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0, repeat.message_id);
+        assert_eq!(taken[0].2, "original");
+    }
+
+    #[tokio::test]
+    async fn failed_commit_blocks_actual_driver_and_survives_restart() {
+        let (store, runtime, agent) = harness("dispatch_fault").await;
+        let id = agent.id;
+        let (_, session) = busy_agent(&store, &runtime, &agent).await;
+        let mut events = runtime.bus.subscribe();
+        crossagents_store_sqlite::sqlx::query("CREATE TRIGGER reject BEFORE INSERT ON events WHEN NEW.type='agent.turn_started' BEGIN SELECT RAISE(ABORT,'fault'); END").execute(store.pool()).await.unwrap();
+        let msg = runtime
+            .send_envelope(
+                &AgentKey::Id(id),
+                Envelope::new(MessageSource::Human, "blocked".into()),
+            )
+            .await
+            .unwrap()
+            .message_id;
+        session.entered.store(false, Ordering::SeqCst);
+        session.hold.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let EventKind::AgentTurnCompleted {
+                    message_id,
+                    stop_reason,
+                    ..
+                } = events.recv().await.unwrap().kind
+                    && message_id == msg
+                {
+                    assert_eq!(stop_reason, StopReason::Error);
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!session.entered.load(Ordering::SeqCst));
+        assert!(runtime.unfinished(0).await.unwrap()[&id].waiting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn old_generation_exit_cannot_poison_live_agent() {
+        let (store, runtime, agent) = harness("old_exit").await;
+        let (_, session) = busy_agent(&store, &runtime, &agent).await;
+        let id = agent.id;
+        let generation = runtime.live.lock().await[&id].generation;
+        let before = store.get_agent(&AgentKey::Id(id)).await.unwrap().status;
+        assert!(
+            !handle_session_event(
+                &runtime.bus,
+                id,
+                SessionEvent::from(SessionEventKind::Exited {
+                    cause: None,
+                    code: None,
+                    message: "stale".into()
+                }),
+                &mut Coalescer::default(),
+                &runtime.live,
+                generation + 1,
+                &mut StreamRules::default(),
+                &runtime.notice_state
+            )
+            .await
+        );
+        assert_eq!(
+            store.get_agent(&AgentKey::Id(id)).await.unwrap().status,
+            before
+        );
+        assert!(runtime.is_live(id).await);
+        session.hold.notify_one();
+    }
+
+    #[tokio::test]
+    async fn steer_intent_without_receipt_is_unknown_on_restart() {
+        let (store, _, agent) = harness("steer_intent").await;
+        let client = MessageId::new();
+        let message = MessageId::new();
+        store
+            .reserve_steer(agent.id, message, Some(client))
+            .await
+            .unwrap();
+        let runtime = Runtime::new(Arc::new(EventBus::new(store)), PluginRegistry::default());
+        assert!(
+            matches!(runtime.claim_client(agent.id,Some(client)).await.unwrap(),ClientClaim::RepeatUnknown(m) if m==message)
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_is_independent_and_deleted_units_are_released() {
+        let (_, runtime, agent) = harness("units").await;
+        let unit = runtime.unit(agent.id).await;
+        let other = runtime.unit(AgentId::new()).await;
+        let _held = unit.lifecycle.lock().await;
+        assert!(other.lifecycle.try_lock().is_ok());
+        assert!(runtime.unit(agent.id).await.lifecycle.try_lock().is_err());
+        runtime.forget_agent(agent.id).await;
+        assert!(!runtime.units.lock().await.contains_key(&agent.id));
+    }
+
+    #[tokio::test]
+    async fn rejected_start_never_dispatches_and_terminal_alone_finishes() {
+        let (store, runtime, agent) = harness("reject").await;
+        let id = agent.id;
+        let msg = runtime
+            .send_envelope(
+                &AgentKey::Id(id),
+                Envelope::new(MessageSource::Human, "once".into()),
+            )
+            .await
+            .unwrap()
+            .message_id;
+        crossagents_store_sqlite::sqlx::query("CREATE TRIGGER reject BEFORE INSERT ON events WHEN NEW.type='agent.turn_started' BEGIN SELECT RAISE(ABORT,'fault'); END").execute(store.pool()).await.unwrap();
+        assert!(runtime.take_external(id).await.is_empty());
+        assert_eq!(runtime.unfinished(0).await.unwrap()[&id].waiting.len(), 1);
+        runtime
+            .bus
+            .publish(EventKind::AgentTurnCompleted {
+                id,
+                message_id: msg,
+                stop_reason: StopReason::Error,
+            })
+            .await
+            .unwrap();
+        assert!(runtime.unfinished(0).await.unwrap()[&id].waiting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn all_concurrent_retries_share_one_delivery() {
+        let (_, runtime, agent) = harness("retries").await;
+        let runtime = Arc::new(runtime);
+        let client = MessageId::new();
+        let gate = runtime.notice_state.gate(agent.id).await;
+        let mut sends = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let runtime = runtime.clone();
+            sends.spawn(async move {
+                runtime
+                    .send_envelope_from(
+                        &AgentKey::Id(agent.id),
+                        Envelope::new(MessageSource::Human, "once".into()),
+                        Some(client),
+                    )
+                    .await
+                    .unwrap()
+            });
+        }
+        tokio::task::yield_now().await;
+        drop(gate);
+        let deliveries = tokio::time::timeout(Duration::from_secs(3), sends.join_all())
+            .await
+            .unwrap();
+        assert!(deliveries.iter().all(|d| d == &deliveries[0]));
+        assert_eq!(runtime.take_external(agent.id).await.len(), 1);
     }
 
     #[tokio::test]
@@ -5431,7 +5164,10 @@ mod tests {
             fn session_id(&self) -> &str {
                 "rec-1"
             }
-            async fn prompt(&self, _text: &str) -> Result<crossagents_core::TurnOutcome, CoreError> {
+            async fn prompt(
+                &self,
+                _text: &str,
+            ) -> Result<crossagents_core::TurnOutcome, CoreError> {
                 Ok(crossagents_core::TurnOutcome {
                     stop_reason: StopReason::EndTurn,
                     turn_id: None,
@@ -5445,6 +5181,9 @@ mod tests {
                 model: Option<&str>,
                 effort: Option<&str>,
             ) -> Result<(), CoreError> {
+                if model == Some("rejected") {
+                    return Err(CoreError::Agent("model rejected".into()));
+                }
                 self.calls
                     .lock()
                     .unwrap()
@@ -5497,6 +5236,18 @@ mod tests {
                 steer: false,
             }),
         );
+
+        let key = AgentKey::Id(agent.id);
+        assert!(
+            runtime
+                .set_model(&key, Some("rejected".into()), Some("high".into()))
+                .await
+                .is_err()
+        );
+        let after = store.get_agent(&key).await.unwrap();
+        assert_eq!(after.model, agent.model);
+        assert_eq!(after.config, agent.config);
+        assert!(store.events_since(0, 20).await.unwrap().is_empty());
 
         // 1. Clearing effort (`Some("")`) removes `config.effort` AND forwards `Some("")` to the live session.
         let cleared = runtime

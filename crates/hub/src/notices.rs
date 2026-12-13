@@ -36,42 +36,38 @@ const BUDGET_EVERY: u32 = 5;
 impl Notices {
     /// Starts the reminder clock and the watch matcher; both end with `shutdown`.
     pub fn start(self: &Arc<Self>, shutdown: CancellationToken) {
-        let clock = self.clone();
-        let stop = shutdown.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(TICK);
-            let mut ticks = 0u32;
-            loop {
-                tokio::select! {
-                    _ = tick.tick() => {}
-                    _ = stop.cancelled() => break,
-                }
-                ticks = ticks.wrapping_add(1);
-                if let Err(err) = clock.fire_due().await {
-                    tracing::warn!(error = %err, "cannot check reminders");
-                }
-                if let Err(err) = clock.runtime.poll_notice_wakes().await {
-                    tracing::warn!(error = %err, "cannot wake on pending notices");
-                }
-                // A waiting rule that ran out wakes its owner once and closes (multica §2.1).
-                if let Err(err) = clock.orchestrator.expire_watches().await {
-                    tracing::warn!(error = %err, "cannot expire watches");
-                }
-                if let Err(err) = clock.orchestrator.expire_questions().await {
-                    tracing::warn!(error = %err, "cannot time out questions");
-                }
-                if ticks.is_multiple_of(BUDGET_EVERY) {
-                    match clock.budgets.check(clock.bus.store().as_ref()).await {
-                        Ok(()) => clock.orchestrator.continue_runs().await,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "cannot check budgets; continuation deferred")
+        // One worker per periodic responsibility. Never enqueue overlapping ticks.
+        for task in 0..5 {
+            let clock = self.clone();
+            let stop = shutdown.clone();
+            tokio::spawn(async move {
+                let mut tick =
+                    tokio::time::interval(if task == 4 { TICK * BUDGET_EVERY } else { TICK });
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {_=stop.cancelled()=>break,_=tick.tick()=>{}}
+                    let work = async {
+                        match task {
+                            0 => clock.fire_due().await,
+                            1 => clock.runtime.poll_notice_wakes().await,
+                            2 => clock.orchestrator.expire_watches().await.map(|_| ()),
+                            3 => clock.orchestrator.expire_questions().await.map(|_| ()),
+                            _ => {
+                                clock.budgets.check(clock.bus.store().as_ref()).await?;
+                                clock.orchestrator.continue_runs().await;
+                                Ok(())
+                            }
                         }
+                    };
+                    tokio::select! {
+                        _=stop.cancelled()=>break,
+                        result=work=>if let Err(err)=result{tracing::warn!(task,%err,"periodic notice work failed");}
                     }
                 }
-            }
-        });
+            });
+        }
         let matcher = self.clone();
-        let mut events = self.bus.subscribe();
+        let mut events = self.bus.reliable();
         tokio::spawn(async move {
             loop {
                 let received = tokio::select! {
@@ -125,12 +121,12 @@ impl Notices {
             if reminder.due_at > now {
                 break; // soonest first
             }
-            store.delete_reminder(&reminder.id).await?;
             if reminder.only_if_open
                 && let Some(task) = reminder.task
                 && let Ok(task) = store.get_task(task).await
                 && ended(task.status)
             {
+                store.delete_reminder(&reminder.id).await?;
                 continue;
             }
             self.bus
@@ -150,8 +146,12 @@ impl Notices {
             } else {
                 format!("Reminder ({}): {}", reminder.id, reminder.note)
             };
-            self.tell(reminder.owner, &format!("reminder:{}", reminder.id), &line)
-                .await;
+            if self
+                .tell(reminder.owner, &format!("reminder:{}", reminder.id), &line)
+                .await
+            {
+                store.delete_reminder(&reminder.id).await?;
+            }
         }
         Ok(())
     }

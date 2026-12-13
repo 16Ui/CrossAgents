@@ -96,6 +96,13 @@ const MAX_CACHE_BYTES = 160 * 1024 * 1024; // 160 MiB blob budget to prevent iOS
 const TEXT_PREVIEW_CAP = 384 * 1024;
 
 const cache = new Map<string, LoadedMobileMedia>();
+let mediaEpoch = 0;
+export function clearMedia() {
+  mediaEpoch++;
+  for (const entry of cache.values()) URL.revokeObjectURL(entry.url);
+  cache.clear();
+  inFlight.clear();
+}
 const inFlight = new Map<string, Promise<LoadedMobileMedia>>();
 
 export function inferMime(name: string, declared: string): string {
@@ -223,6 +230,7 @@ export async function loadMobileAgentMedia(
   const running = inFlight.get(key);
   if (running) return running;
 
+  const epoch = mediaEpoch;
   const task = (async (): Promise<LoadedMobileMedia> => {
     const parts: Uint8Array<ArrayBuffer>[] = [];
     let offset = 0;
@@ -265,10 +273,14 @@ export async function loadMobileAgentMedia(
       }
     }
     const entry: LoadedMobileMedia = { url: blobUrl, blob, mime, name, size: total || blob.size, kind, text };
+    if (mediaEpoch !== epoch) {
+      URL.revokeObjectURL(entry.url);
+      throw new Error("配对已变更");
+    }
     putCache(key, entry);
     return entry;
   })().finally(() => {
-    inFlight.delete(key);
+    if (mediaEpoch === epoch) inFlight.delete(key);
   });
 
   inFlight.set(key, task);
@@ -290,6 +302,7 @@ export async function loadMobileAttachment(
   const running = inFlight.get(key);
   if (running) return running;
 
+  const epoch = mediaEpoch;
   const task = (async (): Promise<LoadedMobileMedia> => {
     const parts: Uint8Array<ArrayBuffer>[] = [];
     let offset = 0;
@@ -327,10 +340,14 @@ export async function loadMobileAttachment(
       }
     }
     const entry: LoadedMobileMedia = { url: blobUrl, blob, mime, name, size: total || blob.size, kind, text };
+    if (mediaEpoch !== epoch) {
+      URL.revokeObjectURL(entry.url);
+      throw new Error("配对已变更");
+    }
     putCache(key, entry);
     return entry;
   })().finally(() => {
-    inFlight.delete(key);
+    if (mediaEpoch === epoch) inFlight.delete(key);
   });
 
   inFlight.set(key, task);

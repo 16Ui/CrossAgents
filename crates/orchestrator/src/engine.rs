@@ -2619,7 +2619,7 @@ The person changed: {}",
 
     pub fn watch(self: &Arc<Self>) {
         let this = self.clone();
-        let mut events = self.bus.subscribe();
+        let mut events = self.bus.reliable();
         tokio::spawn(async move {
             loop {
                 match events.recv().await {

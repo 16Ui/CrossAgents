@@ -1,3 +1,4 @@
+import { memo } from "react";
 // Desktop-grade Markdown prose + syntax-tinted unified diff renderer for CrossAgents Mobile.
 // Supports headings, lists, blockquotes, horizontal rules, tables, fenced code blocks with copy,
 // and inline bold / italic / strikethrough / code / links — zero raw HTML injection.
@@ -307,7 +308,9 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-export function MarkdownView({
+export const MarkdownView = memo(MarkdownBody);
+
+function MarkdownBody({
   text,
   className = "",
   agentId,

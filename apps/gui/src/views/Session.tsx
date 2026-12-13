@@ -48,7 +48,7 @@ import { QUIET_AFTER, actionOf, compressSteps, duration, failed, liveActivity, l
 import { LiveExtras, type LiveTurn } from "../liveTurn";
 import { Ellipsis } from "lucide-react";
 import { PeerMessage, StateWord, useArmed } from "../parts";
-import { useSession, turnExtras, type TranscriptItem, type TranscriptTurn } from "../session";
+import { useSession, type TranscriptItem, type TranscriptTurn } from "../session";
 import { reasonText } from "../lib/delivery";
 import { dismissNotice, useNotices } from "../notices";
 import { QuestionCards, pending, useQuestions } from "../questions";
@@ -77,10 +77,10 @@ const started = (turn: TranscriptTurn) => !!turn.started_at || !!turn.completed_
  * submit to end, queued or running or withdrawn, so it never moves to 接下来 and back
  * (docs/tasks/DELIVERY-AUDIT.md §2, §8 P0-1).
  */
-const inConversation = (turn: TranscriptTurn) => started(turn) || fromPerson(turn) || !!turnExtras(turn).withdrawn;
+const inConversation = (turn: TranscriptTurn) => started(turn) || fromPerson(turn) || !!turn.withdrawn;
 
 /** What 接下来 lists: orchestration messages, waiting; the person's own stay in the chat. */
-const inNextUp = (turn: TranscriptTurn) => !started(turn) && !fromPerson(turn) && !turnExtras(turn).withdrawn;
+const inNextUp = (turn: TranscriptTurn) => !started(turn) && !fromPerson(turn) && !turn.withdrawn;
 
 /**
  * The latest started turn, when it failed because the gateway's content moderation refused the
@@ -153,7 +153,7 @@ export function SessionView({
   sideLabel?: string;
   rounds?: RoundMark[];
 }) {
-  const { transcript, error, reload } = useSession(name);
+  const { transcript, error, reload, earlier } = useSession(name);
   const tree = useRunTree();
   const agents = useAgents();
   const [draft, setDraft] = useState("");
@@ -325,7 +325,7 @@ export function SessionView({
         <ExecutionBar agent={agent} execution={execution.data?.execution} reload={execution.reload} />
         <NoticeBar agent={agent} />
         <LiveInfo.Provider value={live}>
-        <Conversation key={agent.id} agent={agent} turns={turns.filter(inConversation)} switches={transcript.switches ?? []} handoffs={handoffsOf(ledRuns.data ?? [])} works={workDecisions(questions.data?.items ?? [], agent.id)} agents={everyone} tree={runs} top={top} rounds={rounds} focusMessageId={focusMessageId}>
+        <Conversation earlier={transcript.has_more ? earlier : undefined} key={agent.id} agent={agent} turns={turns.filter(inConversation)} switches={transcript.switches ?? []} handoffs={handoffsOf(ledRuns.data ?? [])} works={workDecisions(questions.data?.items ?? [], agent.id)} agents={everyone} tree={runs} top={top} rounds={rounds} focusMessageId={focusMessageId}>
           {outgoing.map((m) => (
             <Sending key={m.key} message={m} agent={agent} />
           ))}
@@ -1082,15 +1082,14 @@ function Sending({ message, agent }: { message: Outgoing; agent: Agent }) {
  */
 function WaitingTurn({ turn, agent }: { turn: TranscriptTurn; agent: Agent }) {
   const [error, setError] = useState<string>();
-  const extras = turnExtras(turn);
-  if (extras.withdrawn) return <div className="turn-note" style={{ alignSelf: "flex-end" }}>— 已撤回，没有发给 {displayName(agent)}</div>;
+  if (turn.withdrawn) return <div className="turn-note" style={{ alignSelf: "flex-end" }}>— 已撤回，没有发给 {displayName(agent)}</div>;
   const act = (action: () => Promise<unknown>) => {
     setError(undefined);
     action().catch((err) => setError(errorText(err)));
   };
   return (
     <div className="turn-note row" style={{ alignSelf: "flex-end", gap: 8 }}>
-      <span>排队中{extras.queued_reason ? ` · ${reasonText(extras.queued_reason)}` : ""}</span>
+      <span>排队中{turn.queued_reason ? ` · ${reasonText(turn.queued_reason)}` : ""}</span>
       <button className="ghost small" title="打断当前这一轮，先发这条（还是同一条消息）" onClick={() => act(() => api.sendMessageNow(agent.id, turn.message_id))}>
         立即发送
       </button>
@@ -1120,6 +1119,7 @@ const findTurn = (element: HTMLElement, id: string) =>
   element.querySelector<HTMLElement>(`[data-turn="${CSS.escape(id)}"]`);
 
 function Conversation({
+  earlier,
   agent,
   turns,
   switches,
@@ -1133,6 +1133,7 @@ function Conversation({
   children,
 }: {
   agent: Agent;
+  earlier?: () => void;
   turns: TranscriptTurn[];
   switches: ModelSwitch[];
   /** The handoffs of the tasks in every run this agent leads. */
@@ -1152,6 +1153,13 @@ function Conversation({
   const stick = useRef(true);
   const [firstTurn, setFirstTurn] = useState<string>();
   const pendingScroll = useRef<{ id: string; offset?: number }>(null);
+  const requestedBefore = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    const old = requestedBefore.current;
+    if (!old || !turns.length || turns[0].message_id === old) return;
+    requestedBefore.current = undefined;
+    setFirstTurn(turns[0].message_id);
+  }, [turns]);
   const remembered = firstTurn ? turns.findIndex((turn) => turn.message_id === firstTurn) : -1;
   const first = remembered >= 0 ? remembered : Math.max(0, turns.length - HISTORY_PAGE);
   const visible = first ? turns.slice(first) : turns;
@@ -1198,7 +1206,7 @@ function Conversation({
   const jumpedRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!focusMessageId || jumpedRef.current === focusMessageId) return;
-    if (!turns.some((t) => t.message_id === focusMessageId)) return;
+    if (!turns.some((t) => t.message_id === focusMessageId)) { earlier?.(); return; }
     jumpedRef.current = focusMessageId;
     jumpTo(focusMessageId);
   }, [focusMessageId, turns]);
@@ -1236,6 +1244,7 @@ function Conversation({
       >
         <div className="convo-inner">
           {top}
+          {!first && earlier && <button type="button" className="ghost small conversation-earlier" onClick={() => { requestedBefore.current = turns[0]?.message_id; stick.current = false; earlier(); }}>加载更早的消息</button>}
           {first > 0 && (
             <button type="button" className="ghost small conversation-earlier" onClick={loadEarlier}>
               加载更早的消息（还有 {first} 回合）

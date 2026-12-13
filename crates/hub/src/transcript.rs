@@ -1,5 +1,8 @@
 //! A session's conversation, rebuilt from its events (`GET /v1/agents/{key}/transcript`).
 
+mod page;
+pub(crate) use page::Selection;
+
 use std::collections::{HashMap, HashSet};
 
 use crossagents_api_types::{
@@ -25,7 +28,7 @@ pub struct Fold {
     exit_pending: bool,
     /// Steers whose read came before their `agent.steered` (the driver reports the read and
     /// the runtime publishes the steer): the item starts out read.
-    read_early: HashSet<MessageId>,
+    pub(crate) read_early: HashSet<MessageId>,
     /// The turn the agent is working on.
     current: Option<MessageId>,
 }
@@ -111,6 +114,10 @@ impl Fold {
     }
 
     pub fn push(&mut self, event: &Event) {
+        self.push_selected(event, false);
+    }
+
+    fn push_selected(&mut self, event: &Event, summary_only: bool) {
         self.last_seq = self.last_seq.max(event.seq);
         match &event.kind {
             EventKind::AgentInput {
@@ -359,7 +366,7 @@ impl Fold {
                 if !std::mem::take(&mut self.exit_pending) {
                     self.last_exit = None;
                 }
-                if let Some(items) = self.active_items() {
+                if !summary_only && let Some(items) = self.active_items() {
                     items.push(TranscriptItem::Error {
                         message: message.clone(),
                     });

@@ -1,8 +1,17 @@
+import { clearMedia } from "./media";
+import { retryDelay, wakeAction } from "./lifecycle";
+import { initOffline, read, write } from "./offline";
+import { resume } from "./outbox";
+import { TranscriptSync } from "../../shared/transcriptSync";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bell, Gauge, MessageSquare } from "lucide-react";
-import { registerServiceWorker } from "./push";
+import { disableWebPush } from "./push";
 import {
+  applyAgentEvent,
   applyTranscriptEvent,
+  cacheScope,
+  mergeQuestions,
+  type QuestionPatch,
   clearPairing,
   loadAvatarCache,
   loadPairing,
@@ -47,20 +56,23 @@ export function App() {
     loadPairing() ? { kind: "connecting", detail: "正在连接中心…" } : { kind: "unpaired" },
   );
 
-  const initialSnap = useRef(loadSnapshot());
-  const [snapshotSavedAt, setSnapshotSavedAt] = useState<string | undefined>(initialSnap.current?.savedAt);
-  const [hubInfo, setHubInfo] = useState<HubInfo | undefined>(initialSnap.current?.hubInfo);
-  const [agents, setAgents] = useState<Agent[]>(initialSnap.current?.agents ?? []);
-  const [questions, setQuestions] = useState<HumanItem[]>(initialSnap.current?.questions ?? []);
-  const [nodes, setNodes] = useState<RemoteNodeInfo[]>(initialSnap.current?.nodes ?? []);
-  const [quota, setQuota] = useState<QuotaResponse | undefined>(initialSnap.current?.quota);
-  const [profile, setProfile] = useState<UserProfile | undefined>(initialSnap.current?.profile);
+  const [initialSnap] = useState(loadSnapshot);
+  const [snapshotSavedAt, setSnapshotSavedAt] = useState<string | undefined>(initialSnap?.savedAt);
+  const [hubInfo, setHubInfo] = useState<HubInfo | undefined>(initialSnap?.hubInfo);
+  const [agents, setAgents] = useState<Agent[]>(initialSnap?.agents ?? []);
+  const [questions, setQuestions] = useState<HumanItem[]>(initialSnap?.questions ?? []);
+  const [nodes, setNodes] = useState<RemoteNodeInfo[]>(initialSnap?.nodes ?? []);
+  const [quota, setQuota] = useState<QuotaResponse | undefined>(initialSnap?.quota);
+  const [profile, setProfile] = useState<UserProfile | undefined>(initialSnap?.profile);
 
   const [transcripts, setTranscripts] = useState<Record<string, Transcript>>(() => loadTranscriptCache());
   const [avatarUrls, setAvatarUrls] = useState<Record<string, string>>(() => loadAvatarCache());
 
   const [tab, setTab] = useState<Tab>("chats");
-  const [sessionStack, setSessionStack] = useState<string[]>([]);
+  const [sessionStack, setSessionStack] = useState<string[]>(() => {
+    const id = read<string>("lastSession");
+    return id && (transcripts[id] || agents.some(a => a.id === id)) ? [id] : [];
+  });
   const openAgentId = sessionStack.length > 0 ? sessionStack[sessionStack.length - 1] : null;
   const [highlightQuestionId, setHighlightQuestionId] = useState<string>();
   const [newChatPreset, setNewChatPreset] = useState<{ node?: string; cwd?: string } | null>(null);
@@ -81,12 +93,57 @@ export function App() {
   }, []);
 
   const transportRef = useRef<HubTransport | null>(null);
+  const [connectMs, setConnectMs] = useState<number>();
   const [transport, setTransport] = useState<HubTransport | null>(null);
+  useEffect(() => {
+    if (pairing) void write({lastSession: openAgentId ?? undefined});
+  }, [pairing, openAgentId]);
+  useEffect(() => {
+    resume(connection.kind === "connected" ? transport : null);
+    return () => resume(null);
+  }, [connection.kind, transport]);
   const [linkStatus, setLinkStatus] = useState<LinkStatus | undefined>(undefined);
   const linkUnsubRef = useRef<(() => void) | null>(null);
   const sseRef = useRef<EventHandle | null>(null);
+  const [sessions] = useState(() => new Map(Object.entries(transcripts).map(([id, t]) =>
+    [id, new TranscriptSync(applyTranscriptEvent, t)] as const)));
+  // Reduce every event immediately. Read the latest journal at paint time so a pending
+  // frame can never restore a stale snapshot over pagination or a newer request.
+  const frame = useRef(0);
+  const paint = useCallback(() => {
+    if (frame.current || document.hidden) return;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = 0;
+      const views: Record<string, Transcript> = {};
+      for (const [id, sync] of sessions) if (sync.current) views[id] = sync.current;
+      setTranscripts(views);
+    });
+  }, [sessions]);
+  useEffect(() => {
+    const visibility = () => {
+      if (!document.hidden) paint();
+      else if (openAgentId) {
+        const current = sessions.get(openAgentId)?.current;
+        if (current) saveTranscriptCacheEntry(current);
+      }
+    };
+    document.addEventListener("visibilitychange", visibility);
+    return () => document.removeEventListener("visibilitychange", visibility);
+  }, [paint, sessions, openAgentId]);
+  function display(t?: Transcript) {
+    if (!t || !pairingRef.current) return;
+    setTranscripts(prev => ({ ...prev, [t.agent.id]: t }));
+    saveTranscriptCacheEntry(t);
+  }
+
   const lastSeqRef = useRef<number | undefined>(undefined);
-  const reconnectTimerRef = useRef<number | null>(null);
+  const attempts = useRef(0);
+  const stateRef = useRef(connection.kind);
+  stateRef.current = connection.kind;
+  const openChanges = useRef<QuestionPatch[] | null>(null);
+  const historyChanges = useRef<QuestionPatch[] | null>(null);
+  const bootstrapGeneration = useRef(0);
+  const bootstrapAgents = useRef<HubEvent[] | null>(null);
   const connectEpochRef = useRef(0);
   const pairingRef = useRef<PairingRecord | null>(pairing);
   pairingRef.current = pairing;
@@ -103,12 +160,12 @@ export function App() {
     quota?: QuotaResponse;
     profile?: UserProfile;
   }>({
-    hubInfo: initialSnap.current?.hubInfo,
-    agents: initialSnap.current?.agents ?? [],
-    questions: initialSnap.current?.questions ?? [],
-    nodes: initialSnap.current?.nodes ?? [],
-    quota: initialSnap.current?.quota,
-    profile: initialSnap.current?.profile,
+    hubInfo: initialSnap?.hubInfo,
+    agents: initialSnap?.agents ?? [],
+    questions: initialSnap?.questions ?? [],
+    nodes: initialSnap?.nodes ?? [],
+    quota: initialSnap?.quota,
+    profile: initialSnap?.profile,
   });
 
   const flushSnapshot = useCallback(() => {
@@ -118,25 +175,26 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void registerServiceWorker();
-    const parseHash = () => {
-      if (window.location.hash.startsWith("#inbox")) {
+    const route = (hash: string) => {
+      const [target,query] = hash.split("?");
+      const params = new URLSearchParams(query);
+      if (target === "#session" && params.get("id")) {
+        setSessionStack([params.get("id")!]);
+      } else if (target === "#inbox" || target === "#status") {
         setSessionStack([]);
-        setTab("inbox");
-        const q = new URLSearchParams(window.location.hash.split("?")[1] || "").get("q");
-        if (q) setHighlightQuestionId(q);
-      }
+        setTab(target === "#status" ? "status" : "inbox");
+        setHighlightQuestionId(params.get("q") || undefined);
+      } else return;
+      history.replaceState(null, "", location.pathname + location.search);
     };
+    const parseHash = () => route(location.hash);
     parseHash();
     window.addEventListener("hashchange", parseHash);
 
     const onSwMsg = (ev: MessageEvent) => {
-      const msg = ev.data as { type?: string; question_id?: string } | undefined;
-      if (msg?.type === "OPEN_QUESTION") {
-        setSessionStack([]);
-        setTab("inbox");
-        if (msg.question_id) setHighlightQuestionId(msg.question_id);
-      }
+      const msg = ev.data;
+      if (msg?.type === "OPEN_NOTICE" && typeof msg.targetHash === "string") route(msg.targetHash);
+      if (msg?.type === "OPEN_QUESTION") route("#inbox?q=" + encodeURIComponent(msg.question_id ?? ""));
     };
     navigator.serviceWorker?.addEventListener("message", onSwMsg);
     return () => {
@@ -167,7 +225,7 @@ export function App() {
             const id = queue.shift()!;
             try {
               const res = await t.request("GET", `/v1/avatars/${encodeURIComponent(id)}`);
-              if (res.status < 400) {
+              if (transportRef.current === t && res.status < 400) {
                 const parsed = JSON.parse(res.body) as { mime: string; data: string };
                 const dataUrl = `data:${parsed.mime};base64,${parsed.data}`;
                 setAvatarUrls((prev) => {
@@ -198,6 +256,34 @@ export function App() {
     }
   }, []);
 
+  // Bootstrap and SSE invalidations share one request generation per resource.
+  const versions = useRef({ nodes: 0, profile: 0, quota: 0 });
+  const refreshResource = useCallback(async (t: HubTransport, resource: keyof typeof versions.current) => {
+    const version = ++versions.current[resource];
+    try {
+      const res = await t.request("GET", `/v1/${resource}`);
+      if (t !== transportRef.current || version !== versions.current[resource] || res.status >= 400) return;
+      const snapshot = snapStateRef.current;
+      switch (resource) {
+        case "nodes":
+          snapshot.nodes = (JSON.parse(res.body) as { nodes: RemoteNodeInfo[] }).nodes ?? [];
+          setNodes(snapshot.nodes);
+          break;
+        case "profile":
+          snapshot.profile = JSON.parse(res.body) as UserProfile;
+          setProfile(snapshot.profile);
+          break;
+        case "quota":
+          snapshot.quota = JSON.parse(res.body) as QuotaResponse;
+          setQuota(snapshot.quota);
+          break;
+      }
+      flushSnapshot();
+    } catch {
+      // Keep the last good snapshot while offline.
+    }
+  }, [flushSnapshot]);
+
   /**
    * Progressive non-blocking sync: each endpoint updates UI the millisecond it resolves
    * (instead of stalling the chat list behind slower upstream `/v1/quota` checks).
@@ -205,17 +291,23 @@ export function App() {
    */
   const bootstrap = useCallback(
     async (t: HubTransport): Promise<boolean> => {
+      const generation = ++bootstrapGeneration.current;
+      const fresh = () => generation === bootstrapGeneration.current && transportRef.current === t;
+      const changes: HubEvent[] = [];
+      bootstrapAgents.current = changes;
       setRefreshing(true);
       let coreOk = false;
 
       const agentsP = t
         .request("GET", "/v1/agents")
         .then((res) => {
-          if (res.status < 400) {
+          if (fresh() && res.status < 400) {
             const nextAgents = (JSON.parse(res.body) as { agents: Agent[] }).agents ?? [];
             coreOk = true;
-            snapStateRef.current.agents = nextAgents;
-            setAgents(nextAgents);
+            bootstrapAgents.current = null;
+            const merged = changes.sort((a, b) => a.seq - b.seq).reduce(applyAgentEvent, nextAgents);
+            snapStateRef.current.agents = merged;
+            setAgents(merged);
             fetchAvatars(t, nextAgents, false);
           }
         })
@@ -224,26 +316,26 @@ export function App() {
       // Fetch ONLY open questions on bootstrap (~12 bytes vs ~111 KB gzip for full history) so
       // relay links stay fast and never trigger n0 relay rate-limiting; full history loads when
       // opening the Inbox tab.
+      const questionPatches: QuestionPatch[] = [];
+      openChanges.current = questionPatches;
       const questionsP = t
         .request("GET", "/v1/questions")
         .then((res) => {
-          if (res.status < 400) {
-            const openItems = (JSON.parse(res.body) as { items: HumanItem[] }).items ?? [];
-            setQuestions((prev) => {
-              const openIds = new Set(openItems.map((q) => q.id));
-              const keptHistory = prev.filter((q) => q.status !== "open" && !openIds.has(q.id));
-              const nextQuestions = [...openItems, ...keptHistory];
-              snapStateRef.current.questions = nextQuestions;
-              return nextQuestions;
-            });
-          }
+          if (!fresh() || res.status >= 400) return;
+          const open = (JSON.parse(res.body) as { items: HumanItem[] }).items ?? [];
+          const ids = new Set(open.map(item => item.id));
+          const snapshot = snapStateRef.current;
+          const history = snapshot.questions.filter(q => q.status !== "open" && !ids.has(q.id));
+          snapshot.questions = mergeQuestions([...open, ...history], questionPatches);
+          setQuestions(snapshot.questions);
         })
+        .finally(() => { if (openChanges.current === questionPatches) openChanges.current = null; })
         .catch(() => {});
 
       const infoP = t
         .request("GET", "/v1/info")
         .then((res) => {
-          if (res.status < 400) {
+          if (fresh() && res.status < 400) {
             const nextInfo = JSON.parse(res.body) as HubInfo;
             coreOk = true;
             snapStateRef.current.hubInfo = nextInfo;
@@ -252,51 +344,24 @@ export function App() {
         })
         .catch(() => {});
 
-      const nodesP = t
-        .request("GET", "/v1/nodes")
-        .then((res) => {
-          if (res.status < 400) {
-            const nextNodes = (JSON.parse(res.body) as { nodes: RemoteNodeInfo[] }).nodes ?? [];
-            snapStateRef.current.nodes = nextNodes;
-            setNodes(nextNodes);
-          }
-        })
-        .catch(() => {});
-
-      const profileP = t
-        .request("GET", "/v1/profile")
-        .then((res) => {
-          if (res.status < 400) {
-            const nextProfile = JSON.parse(res.body) as UserProfile;
-            snapStateRef.current.profile = nextProfile;
-            setProfile(nextProfile);
-          }
-        })
-        .catch(() => {});
-
-      // Quota probes upstream providers on Hub and can take seconds; run completely off the
-      // critical path so the conversation list refreshes immediately.
-      void t
-        .request("GET", "/v1/quota")
-        .then((res) => {
-          if (res.status < 400) {
-            const nextQuota = JSON.parse(res.body) as QuotaResponse;
-            snapStateRef.current.quota = nextQuota;
-            setQuota(nextQuota);
-            flushSnapshot();
-          }
-        })
-        .catch(() => {});
+      const nodesP = refreshResource(t, "nodes");
+      const profileP = refreshResource(t, "profile");
+      // Vendor probes can take seconds and must not delay first paint.
+      void refreshResource(t, "quota");
 
       try {
         await Promise.all([agentsP, questionsP, infoP, nodesP, profileP]);
+        if (!fresh()) return true;
         if (coreOk) flushSnapshot();
         return coreOk;
       } finally {
-        setRefreshing(false);
+        if (fresh()) {
+          bootstrapAgents.current = null;
+          setRefreshing(false);
+        }
       }
     },
-    [fetchAvatars, flushSnapshot],
+    [fetchAvatars, flushSnapshot, refreshResource],
   );
 
   const handleEvent = useCallback(
@@ -314,120 +379,40 @@ export function App() {
 
       switch (ev.type) {
         case "agent.created":
-        case "agent.updated": {
-          const agent = data.agent as Agent | undefined;
-          if (!agent) break;
-          setAgents((prev) => {
-            const idx = prev.findIndex((a) => a.id === agent.id);
-            const next = idx >= 0 ? prev.map((a, i) => (i === idx ? agent : a)) : [agent, ...prev];
-            snapStateRef.current.agents = next;
-            return next;
-          });
-          fetchAvatars(t, [agent], true);
-          break;
-        }
-        case "agent.removed": {
-          const id = data.id as string;
-          setAgents((prev) => {
-            const next = prev.filter((a) => a.id !== id);
-            snapStateRef.current.agents = next;
-            return next;
-          });
-          break;
-        }
-        case "agent.status_changed": {
-          const id = data.id as string;
-          const to = data.to as Agent["status"];
-          setAgents((prev) => {
-            const next = prev.map((a) => (a.id === id ? { ...a, status: to } : a));
-            snapStateRef.current.agents = next;
-            return next;
-          });
-          break;
-        }
+        case "agent.updated":
+        case "agent.removed":
+        case "agent.status_changed":
         case "agent.model_changed": {
-          const id = data.id as string;
-          const model = (data.model as string | null) ?? null;
-          const hasEffort = "effort" in data;
-          const effort = (data.effort as string | null) ?? undefined;
-          setAgents((prev) => {
-            const next = prev.map((a) =>
-              a.id === id
-                ? {
-                    ...a,
-                    model,
-                    config: hasEffort ? { ...(a.config ?? {}), effort } : a.config,
-                  }
-                : a,
-            );
+          bootstrapAgents.current?.push(ev);
+          setAgents(prev => {
+            const next = applyAgentEvent(prev, ev);
             snapStateRef.current.agents = next;
             return next;
           });
+          if (ev.type === "agent.removed") sessions.delete(data.id as string);
+          if (data.agent) fetchAvatars(t, [data.agent as Agent], true);
           break;
         }
         case "human.asked":
         case "human.answered": {
           const item = data.item as HumanItem | undefined;
-          if (!item) break;
-          setQuestions((prev) => {
-            const idx = prev.findIndex((q) => q.id === item.id);
-            const next = idx >= 0 ? prev.map((q, i) => (i === idx ? item : q)) : [item, ...prev];
-            snapStateRef.current.questions = next;
-            return next;
-          });
+          if (item) updateQuestion(item);
           break;
         }
-        case "human.dismissed": {
-          const id = data.id as string;
-          setQuestions((prev) => {
-            const next = prev.map((q) => (q.id === id ? { ...q, status: "dismissed" as const } : q));
-            snapStateRef.current.questions = next;
-            return next;
-          });
+        case "human.dismissed":
+          updateQuestion({id: data.id as string, dismissed:true});
           break;
-        }
-        case "profile.updated": {
-          void t
-            .request("GET", "/v1/profile")
-            .then((r) => {
-              if (r.status < 400) {
-                const nextProfile = JSON.parse(r.body) as UserProfile;
-                snapStateRef.current.profile = nextProfile;
-                setProfile(nextProfile);
-                flushSnapshot();
-              }
-            })
-            .catch(() => {});
+        case "profile.updated":
+          void refreshResource(t, "profile");
           break;
-        }
-        case "node.changed": {
-          void t
-            .request("GET", "/v1/nodes")
-            .then((r) => {
-              if (r.status < 400) {
-                const nextNodes = (JSON.parse(r.body) as { nodes: RemoteNodeInfo[] }).nodes;
-                snapStateRef.current.nodes = nextNodes;
-                setNodes(nextNodes);
-              }
-            })
-            .catch(() => {});
+        case "node.changed":
+          void refreshResource(t, "nodes");
           break;
-        }
         case "account.quota_updated":
         case "account.created":
-        case "account.removed": {
-          void t
-            .request("GET", "/v1/quota")
-            .then((r) => {
-              if (r.status < 400) {
-                const nextQuota = JSON.parse(r.body) as QuotaResponse;
-                snapStateRef.current.quota = nextQuota;
-                setQuota(nextQuota);
-              }
-            })
-            .catch(() => {});
+        case "account.removed":
+          void refreshResource(t, "quota");
           break;
-        }
         case "hub.update.changed": {
           setHubUpdateTick((n) => n + 1);
           break;
@@ -435,6 +420,8 @@ export function App() {
         case "device.revoked": {
           const dev = data.device as { id?: string } | undefined;
           if (dev?.id && dev.id === pairingRef.current?.deviceId) {
+            connectEpochRef.current++;
+            resume(null);
             sseRef.current?.cancel();
             setConnection({ kind: "revoked", message: "该设备授权已在中心被吊销，请重新扫码配对" });
           }
@@ -445,26 +432,25 @@ export function App() {
       if (ev.type.startsWith("agent.")) {
         const targetId = (data.id as string | undefined) ?? (data.agent as Agent | undefined)?.id;
         if (targetId) {
-          setTranscripts((prev) => {
-            const cur = prev[targetId];
-            if (!cur) return prev;
-            const updated = applyTranscriptEvent(cur, ev);
-            if (ev.type === "agent.turn_completed" || ev.type === "agent.input") {
-              saveTranscriptCacheEntry(updated);
-            }
-            return { ...prev, [targetId]: updated };
-          });
+          const session = sessions.get(targetId);
+          const updated = session?.push(ev);
+          if (session?.takeRefresh()) setSessionRefreshKey(k => k + 1);
+          if (updated) {
+            paint();
+            if (ev.type === "agent.turn_completed" || ev.type === "agent.input") saveTranscriptCacheEntry(updated);
+          }
         }
       }
     },
-    [fetchAvatars, flushSnapshot],
+    [fetchAvatars, flushSnapshot, refreshResource],
   );
 
   const teardown = useCallback(async () => {
-    if (reconnectTimerRef.current) {
-      window.clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
+    resume(null);
+    bootstrapGeneration.current++;
+    bootstrapAgents.current = null;
+    openChanges.current = null;
+    setRefreshing(false);
     linkUnsubRef.current?.();
     linkUnsubRef.current = null;
     setLinkStatus(undefined);
@@ -479,7 +465,13 @@ export function App() {
   const connect = useCallback(
     async (record: PairingRecord) => {
       const epoch = ++connectEpochRef.current;
+      const started = performance.now();
       await teardown();
+      if (epoch !== connectEpochRef.current) return;
+      if (!navigator.onLine) {
+        setConnection({kind:"hub_offline", message:"当前离线，可查看缓存并暂存消息"});
+        return;
+      }
       setConnection({
         kind: "connecting",
         detail: record.mode === "iroh" ? "正在经加密中继连接中心…" : `正在连接 ${record.host}…`,
@@ -496,13 +488,12 @@ export function App() {
           return;
         }
         transportRef.current = t;
-        setTransport(t);
+
         setLinkStatus(t.linkStatus);
         linkUnsubRef.current =
           t.onLinkStatusChange?.((status) => {
             if (epoch === connectEpochRef.current) setLinkStatus(status);
           }) ?? null;
-        setConnection({ kind: "connected", mode: t.mode });
 
         if (record.mode === "iroh" && t.connectedRelay && t.connectedRelay !== record.relay) {
           const updated: PairingRecord = { ...record, relay: t.connectedRelay };
@@ -510,49 +501,32 @@ export function App() {
           pairingRef.current = updated;
         }
 
-        // Open SSE live event stream IN PARALLEL with progressive bootstrap so streaming replies
-        // and status updates flow immediately without waiting for the full snapshot round-trip.
-        const ssePromise = t
-          .subscribeEvents(
-            lastSeqRef.current,
-            (raw) => handleEvent(raw, t),
-            (err) => {
-              if (epoch !== connectEpochRef.current) return;
-              if (err.code === "unauthorized") {
-                setConnection({ kind: "revoked", message: err.message });
-                return;
-              }
-              setConnection({ kind: "hub_offline", message: "实时连接已断开，正在重连…" });
-              reconnectTimerRef.current = window.setTimeout(() => {
-                if (pairingRef.current && epoch === connectEpochRef.current) {
-                  void connect(pairingRef.current);
-                }
-              }, 3000);
-            },
-          )
-          .then((handle) => {
-            if (epoch !== connectEpochRef.current) {
-              handle.cancel();
-              return;
-            }
-            sseRef.current = handle;
-          })
-          .catch((err) => {
+        // Establish the stream boundary before loading snapshots. An EOF can arrive
+        // even before subscribeEvents resolves, so invalidate that handle synchronously.
+        const handle = await t.subscribeEvents(
+          lastSeqRef.current,
+          raw => { if (epoch === connectEpochRef.current) handleEvent(raw, t); },
+          err => {
             if (epoch !== connectEpochRef.current) return;
-            const te = err instanceof TransportError ? err : new TransportError("hub_offline", String(err));
-            if (te.code === "unauthorized") {
-              setConnection({ kind: "revoked", message: te.message });
-              return;
-            }
-            setConnection({ kind: "hub_offline", message: "实时事件流连接失败，正在重连…" });
-            reconnectTimerRef.current = window.setTimeout(() => {
-              if (pairingRef.current && epoch === connectEpochRef.current) {
-                void connect(pairingRef.current);
-              }
-            }, 3000);
-          });
-
-        await Promise.all([bootstrap(t), ssePromise]);
+            connectEpochRef.current++;
+            resume(null);
+            setConnection(err.code === "unauthorized"
+              ? { kind: "revoked", message: err.message }
+              : { kind: "hub_offline", message: "实时连接已断开，正在重连…" });
+          },
+        );
+        if (epoch !== connectEpochRef.current) {
+          handle.cancel();
+          return;
+        }
+        setConnectMs(Math.round(performance.now()-started));
+        sseRef.current = handle;
+        setTransport(t);
+        setConnection({ kind: "connected", mode: t.mode });
+        const ok = await bootstrap(t);
+        if (!ok && epoch === connectEpochRef.current) {
+          setConnection({kind:"hub_offline", message:"中心未响应，正在重连…"});
+        }
       } catch (err) {
         if (epoch !== connectEpochRef.current) return;
         const te = err instanceof TransportError ? err : new TransportError("hub_offline", String(err));
@@ -582,89 +556,164 @@ export function App() {
   }, [pairing]);
 
   useEffect(() => {
+    if (connection.kind === "connected") {
+      // A rapidly flapping stream must not continually reset the backoff.
+      const timer = setTimeout(() => { attempts.current = 0; }, 15000);
+      return () => clearTimeout(timer);
+    }
+    if (!["hub_offline","relay_unreachable","revoked"].includes(connection.kind)) return;
+    connectEpochRef.current++;
+    void teardown();
+    if (connection.kind === "revoked" || !navigator.onLine || document.hidden) return;
+    const timer = setTimeout(() => {
+      if (pairingRef.current && !document.hidden) void connect(pairingRef.current);
+    }, retryDelay(attempts.current++));
+    return () => clearTimeout(timer);
+  }, [connection, connect, teardown]);
+
+  useEffect(() => {
     let hiddenAt = 0;
-    let wakeChecking = false;
-
-    const onWake = async (forceProbe: boolean) => {
-      if (document.visibilityState === "hidden") {
-        hiddenAt = Date.now();
+    let probing = false;
+    let networkChanged = false;
+    const wake = async () => {
+      if (document.hidden) {
+        if (!hiddenAt) hiddenAt = Date.now();
         return;
       }
-      void registerServiceWorker();
-      const rec = pairingRef.current;
-      if (!rec || wakeChecking) return;
-      const cur = transportRef.current;
-      if (!cur || cur.isClosed()) {
-        void connect(rec);
-        return;
-      }
-      const sleptMs = hiddenAt > 0 ? Date.now() - hiddenAt : 0;
+      const record = pairingRef.current;
+      if (!record || !navigator.onLine || stateRef.current === "revoked") return;
+      const elapsed = hiddenAt ? Date.now() - hiddenAt : 0;
       hiddenAt = 0;
-
-      // After >3s in background/lock-screen (or network change), probe the socket with tight
-      // timeouts first so a dead iOS-reclaimed socket triggers immediate reconnect instead of
-      // hanging `bootstrap()` for 35s.
-      if ((forceProbe || sleptMs >= 3000) && cur.wakeCheck) {
-        wakeChecking = true;
-        try {
-          const state = await cur.wakeCheck();
-          if (transportRef.current !== cur) return;
-          if (state === "dead") {
-            if (pairingRef.current) void connect(pairingRef.current);
-            return;
-          }
-        } finally {
-          wakeChecking = false;
-        }
-      } else if (cur.linkStatus && cur.linkStatus.kind !== "p2p") {
-        void cur.retryP2p?.();
+      const current = transportRef.current;
+      if (stateRef.current === "connecting" && !networkChanged && elapsed < 60000) return;
+      const action = wakeAction(elapsed, networkChanged, !!current && !current.isClosed() && !!sseRef.current);
+      networkChanged = false;
+      if (action === "reconnect" || !current) {
+        void connect(record);
+        return;
       }
-
-      void bootstrap(cur).then((ok) => {
-        if (!ok && pairingRef.current && transportRef.current === cur) {
-          void connect(pairingRef.current);
-        } else if (ok) {
-          setSessionRefreshKey((k) => k + 1);
-        }
-      });
+      if (action !== "probe" || probing) return;
+      probing = true;
+      let timer: number | undefined;
+      try {
+        const state = await Promise.race([
+          current.wakeCheck?.() ?? current.request("GET", "/v1/info").then(res => res.status < 400 ? "alive" : "dead"),
+          new Promise(resolve => { timer = window.setTimeout(() => resolve("dead"), 4000); }),
+        ]);
+        if (state !== "alive" && transportRef.current === current) void connect(record);
+      } catch {
+        if (transportRef.current === current) void connect(record);
+      } finally {
+        clearTimeout(timer);
+        probing = false;
+      }
     };
-
-    const onVis = () => {
-      void onWake(false);
+    const offline = () => {
+      if (!pairingRef.current || stateRef.current === "revoked") return;
+      resume(null);
+      networkChanged = true;
+      setConnection({kind:"hub_offline", message:"当前离线，可查看缓存并暂存消息"});
     };
-    const onOnline = () => {
-      void onWake(true);
+    let timer: number;
+    const online = () => {
+      networkChanged = true;
+      clearTimeout(timer);
+      timer = window.setTimeout(wake, 250);
     };
-    document.addEventListener("visibilitychange", onVis);
-    window.addEventListener("online", onOnline);
+    const network = (navigator as Navigator & {connection?: EventTarget & {type?: string}}).connection;
+    let networkType = network?.type;
+    // Connection.change also fires for bandwidth estimates. A throughput change alone
+    // must not tear down a healthy upload or restart the event stream.
+    const onNetworkChange = () => {
+      if (network?.type && network.type !== networkType) {
+        networkType = network.type;
+        online();
+      }
+    };
+    const restore = (event: PageTransitionEvent) => { if (event.persisted) online(); };
+    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("online", online);
+    window.addEventListener("offline", offline);
+    window.addEventListener("pageshow", restore);
+    network?.addEventListener("change", onNetworkChange);
     return () => {
-      document.removeEventListener("visibilitychange", onVis);
-      window.removeEventListener("online", onOnline);
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", wake);
+      window.removeEventListener("online", online);
+      window.removeEventListener("offline", offline);
+      window.removeEventListener("pageshow", restore);
+      network?.removeEventListener("change", onNetworkChange);
     };
-  }, [bootstrap, connect]);
+  }, [connect]);
 
   // Lazily fetch answered/dismissed question history only when opening the Inbox tab.
   useEffect(() => {
     if (tab !== "inbox" || !transport || transport.isClosed()) return;
     let cancelled = false;
+    const changes: QuestionPatch[] = [];
+    historyChanges.current = changes;
     void transport
       .request("GET", "/v1/questions?all=true")
       .then((res) => {
-        if (cancelled || res.status >= 400) return;
+        if (cancelled || transportRef.current !== transport || res.status >= 400) return;
         const nextQuestions = (JSON.parse(res.body) as { items: HumanItem[] }).items ?? [];
-        snapStateRef.current.questions = nextQuestions;
-        setQuestions(nextQuestions);
+        const merged = mergeQuestions(nextQuestions, changes);
+        snapStateRef.current.questions = merged;
+        setQuestions(merged);
       })
+      .finally(() => { if (historyChanges.current === changes) historyChanges.current = null; })
       .catch(() => {});
     return () => {
+      historyChanges.current = null;
       cancelled = true;
     };
   }, [tab, transport]);
 
+  function updateQuestion(updated: QuestionPatch) {
+    openChanges.current?.push(updated);
+    historyChanges.current?.push(updated);
+    const snapshot = snapStateRef.current;
+    snapshot.questions = mergeQuestions(snapshot.questions, [updated]);
+    setQuestions(snapshot.questions);
+    flushSnapshot();
+  }
+
+  useEffect(() => {
+    if (connection.kind === "revoked") forget();
+  }, [connection.kind]);
+
+  function forget() {
+    connectEpochRef.current++;
+    resume(null);
+    pairingRef.current = null;
+    setHubInfo(undefined);
+    setSnapshotSavedAt(undefined);
+    snapStateRef.current = { agents: [], questions: [], nodes: [] };
+    void disableWebPush(transportRef.current).catch(() => {});
+    clearMedia();
+    clearPairing();
+    setSessionStack([]);
+    setTab("chats");
+    setNewChatPreset(null);
+    setHighlightQuestionId(undefined);
+    setPairing(null);
+    setAgents([]);
+    setQuestions([]);
+    setNodes([]);
+    setQuota(undefined);
+    setProfile(undefined);
+    setAvatarUrls({});
+    avatarUrlsRef.current = {};
+    sessions.clear();
+    lastSeqRef.current = undefined;
+    setTranscripts({});
+  }
+
   if (!pairing) {
     return (
       <PairingScreen
-        onPaired={(record) => {
+        onPaired={async (record) => {
+          await initOffline(cacheScope(record));
           savePairing(record);
           lastSeqRef.current = undefined;
           setPairing(record);
@@ -689,9 +738,7 @@ export function App() {
 
   const handleBannerAction = () => {
     if (connection.kind === "revoked") {
-      clearPairing();
-      setSessionStack([]);
-      setPairing(null);
+      forget();
     } else {
       void connect(pairingRef.current ?? pairing);
     }
@@ -700,6 +747,7 @@ export function App() {
   if (openAgentId) {
     return (
       <SessionScreen
+        accounts={quota?.accounts}
         key={openAgentId}
         agentId={openAgentId}
         agent={agents.find((a) => a.id === openAgentId)}
@@ -724,37 +772,34 @@ export function App() {
             snapStateRef.current.agents = next;
             return next;
           });
-          setTranscripts((prev) => {
-            const cur = prev[updated.id];
-            if (!cur) return prev;
-            const nextT = { ...cur, agent: updated };
-            saveTranscriptCacheEntry(nextT);
-            return { ...prev, [updated.id]: nextT };
-          });
+          display(sessions.get(updated.id)?.patch(t => ({ ...t, agent: updated })));
         }}
-        onLoadedTranscript={(t) => {
-          setTranscripts((prev) => ({ ...prev, [t.agent.id]: t }));
-          saveTranscriptCacheEntry(t);
-          if (t.last_seq > (lastSeqRef.current ?? 0)) lastSeqRef.current = t.last_seq;
-          setAgents((prev) => {
-            const idx = prev.findIndex((a) => a.id === t.agent.id);
-            if (idx < 0) return prev;
-            const cur = prev[idx];
-            if (
-              cur.status === t.agent.status &&
-              cur.model === t.agent.model &&
-              cur.topic === t.agent.topic &&
-              cur.archived_at === t.agent.archived_at
-            ) {
-              return prev;
-            }
-            const next = prev.map((a, i) => (i === idx ? t.agent : a));
-            snapStateRef.current.agents = next;
-            return next;
-          });
+        onStartTranscript={() => {
+          const sync = sessions.get(openAgentId) ?? new TranscriptSync(applyTranscriptEvent);
+          sessions.delete(openAgentId);
+          sessions.set(openAgentId, sync);
+          if (sessions.size > 6) {
+            sessions.delete(sessions.keys().next().value!);
+            paint();
+          }
+          const token = sync.begin();
+          return (t?: Transcript) => {
+            if (sessions.get(openAgentId) !== sync || !sync.isPending(token)) return;
+            display(sync.finish(token, t));
+            if (sync.takeRefresh()) setSessionRefreshKey(k => k + 1);
+            else if (!sync.current) sessions.delete(openAgentId);
+          };
+        }}
+        onOlderTranscript={(older, before) => {
+          display(sessions.get(openAgentId)?.patch(t => {
+            if (t.turns[0]?.message_id !== before) return t;
+            const seen = new Set(t.turns.map(turn => turn.message_id));
+            return { ...t, turns: [...older.turns.filter(turn => !seen.has(turn.message_id)), ...t.turns],
+              has_more: older.has_more, total_turns: older.total_turns ?? t.total_turns };
+          }));
         }}
         onAnsweredQuestion={(updated) => {
-          setQuestions((prev) => prev.map((q) => (q.id === updated.id ? updated : q)));
+          updateQuestion(updated);
         }}
       />
     );
@@ -811,13 +856,14 @@ export function App() {
           isConnected={isConnected}
           onRefresh={() => (transport ? void bootstrap(transport) : void connect(pairing))}
           onUpdatedQuestion={(updated) => {
-            setQuestions((prev) => prev.map((q) => (q.id === updated.id ? updated : q)));
+            updateQuestion(updated);
           }}
         />
       )}
 
       {tab === "status" && (
         <StatusView
+          connectMs={connectMs}
           pairing={pairingRef.current ?? pairing}
           connection={connection}
           linkStatus={linkStatus}
@@ -829,19 +875,7 @@ export function App() {
           hubUpdateTick={hubUpdateTick}
           onReconnect={() => void connect(pairingRef.current ?? pairing)}
           onRefresh={() => (transport ? void bootstrap(transport) : void connect(pairingRef.current ?? pairing))}
-          onForget={() => {
-            clearPairing();
-            setSessionStack([]);
-            setPairing(null);
-            setAgents([]);
-            setQuestions([]);
-            setNodes([]);
-            setQuota(undefined);
-            setProfile(undefined);
-            setAvatarUrls({});
-            avatarUrlsRef.current = {};
-            setTranscripts({});
-          }}
+          onForget={forget}
         />
       )}
 

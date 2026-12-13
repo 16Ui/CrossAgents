@@ -20,6 +20,7 @@ export interface HttpReply {
 }
 
 export interface RequestOptions {
+  signal?: AbortSignal;
   onProgress?: (sent: number, total: number) => void;
 }
 
@@ -225,6 +226,7 @@ interface WasmLinkSessionInstance {
     path: string,
     body?: string,
     onProgress?: (sent: number, total: number) => void,
+    cancelled?: () => boolean,
   ): Promise<string>;
   subscribe_events(
     since: number | undefined,
@@ -748,7 +750,7 @@ export class IrohWasmTransport implements HubTransport {
   ): Promise<HttpReply> {
     try {
       const jsonBody = body === undefined ? undefined : JSON.stringify(body);
-      const raw = await this.session.request(method, path, jsonBody, opts?.onProgress);
+      const raw = await this.session.request(method, path, jsonBody, opts?.onProgress, opts?.signal ? () => !!opts.signal?.aborted : undefined);
       return JSON.parse(raw) as HttpReply;
     } catch (err) {
       throw parseWasmError(err);
@@ -849,6 +851,10 @@ export class DirectHttpTransport implements HubTransport {
         xhr.onabort = () => {
           reject(new TransportError("transport", "上传已取消"));
         };
+        const abort = () => xhr.abort();
+        opts.signal?.throwIfAborted();
+        opts.signal?.addEventListener("abort", abort, {once:true});
+        xhr.onloadend = () => opts.signal?.removeEventListener("abort", abort);
         xhr.send(jsonBody);
       });
     }
@@ -861,6 +867,7 @@ export class DirectHttpTransport implements HubTransport {
           "x-crossagents-client-os": detectClientOs(),
           ...(jsonBody === undefined ? {} : { "Content-Type": "application/json" }),
         },
+        signal: opts?.signal,
         body: jsonBody,
       });
     } catch (err) {
@@ -881,25 +888,22 @@ export class DirectHttpTransport implements HubTransport {
     const controller = new AbortController();
     const query = since && since > 0 ? `since=${since}` : "live=true";
 
-    (async () => {
+    // Resolve the subscription only after Hub has registered the live receiver.
+    // The reconnect snapshot taken by App must come after that boundary.
+    const deadline = window.setTimeout(() => controller.abort(), 15000);
+    const res = await fetch(`${this.baseUrl}/v1/events?${query}`, {
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        "x-crossagents-client-os": detectClientOs(),
+        Accept: "text/event-stream",
+      },
+      signal: controller.signal,
+    }).finally(() => window.clearTimeout(deadline));
+    if (res.status === 401) throw new TransportError("unauthorized", "设备授权已失效或被中心吊销", 401);
+    if (!res.ok || !res.body) throw new TransportError("http", `事件流 HTTP ${res.status}`, res.status);
+    const reader = res.body.getReader();
+    void (async () => {
       try {
-        const res = await fetch(`${this.baseUrl}/v1/events?${query}`, {
-          headers: {
-            Authorization: `Bearer ${this.token}`,
-            "x-crossagents-client-os": detectClientOs(),
-            Accept: "text/event-stream",
-          },
-          signal: controller.signal,
-        });
-        if (res.status === 401) {
-          onError(new TransportError("unauthorized", "设备授权已失效或被中心吊销", 401));
-          return;
-        }
-        if (!res.ok || !res.body) {
-          onError(new TransportError("http", `事件流 HTTP ${res.status}`, res.status));
-          return;
-        }
-        const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
         while (true) {

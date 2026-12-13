@@ -14,8 +14,9 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use crossagents_core::{EventBus, EventKind};
+use crossagents_core::{RunStatus, StopReason};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +31,64 @@ use crate::api::{ApiResult, AppError, AppState};
 const VAPID_SUBJECT: &str = "mailto:crossagents-hub@localhost.invalid";
 const MAX_SUBSCRIPTIONS: usize = 32;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PushPreferences {
+    // Missing preferences preserve the original approval / question behaviour.
+    mute_questions: bool,
+    mute_approvals: bool,
+    completed: bool,
+    errors: bool,
+    runs: bool,
+    quota: bool,
+    private: bool,
+    quiet_start: Option<u16>,
+    quiet_end: Option<u16>,
+    utc_offset: i32,
+}
+
+impl PushPreferences {
+    fn allows(&self, category: &str, now: DateTime<Utc>) -> bool {
+        let enabled = match category {
+            "question" => !self.mute_questions,
+            "approval" => !self.mute_approvals,
+            "completed" => self.completed,
+            "errors" => self.errors,
+            "runs" => self.runs,
+            "quota" => self.quota,
+            "test" => return true,
+            _ => false,
+        };
+        if let (Some(start), Some(end)) = (self.quiet_start, self.quiet_end) {
+            let minute = (now.num_seconds_from_midnight() as i32 / 60
+                + self.utc_offset.clamp(-840, 840))
+            .rem_euclid(1440) as u16;
+            let quiet = if start > end {
+                minute >= start || minute < end
+            } else {
+                minute >= start && minute < end
+            };
+            if quiet {
+                return false;
+            }
+        }
+        enabled
+    }
+}
+
+fn low_quota(status: &crossagents_core::AccountStatus) -> bool {
+    let low = |w: &crossagents_core::RateWindow| {
+        w.used_percent >= crate::accounts::LOW_PERCENT
+            && w.resets_at.is_none_or(|reset| reset > Utc::now())
+    };
+    status.limit_reached
+        || status.rate_limits.iter().any(low)
+        || status
+            .limits
+            .iter()
+            .any(|limit| limit.reached || limit.windows.iter().any(low))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushSubscriptionRecord {
     pub endpoint: String,
@@ -38,6 +97,8 @@ pub struct PushSubscriptionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub preferences: PushPreferences,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,12 +111,15 @@ pub struct SubscribeRequest {
     pub endpoint: String,
     pub p256dh: String,
     pub auth: String,
+    #[serde(default)]
+    pub preferences: PushPreferences,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SubscribeResponse {
     pub ok: bool,
     pub count: usize,
+    pub preferences_supported: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +187,7 @@ impl WebPushService {
         endpoint: String,
         p256dh: String,
         auth: String,
+        preferences: PushPreferences,
     ) -> Result<usize, String> {
         let endpoint = endpoint.trim().to_owned();
         if !endpoint.starts_with("https://") {
@@ -136,6 +201,7 @@ impl WebPushService {
             existing.auth = auth;
             existing.device_id = device_id;
             existing.created_at = Utc::now();
+            existing.preferences = preferences;
         } else {
             subs.push(PushSubscriptionRecord {
                 endpoint,
@@ -143,6 +209,7 @@ impl WebPushService {
                 auth,
                 device_id,
                 created_at: Utc::now(),
+                preferences,
             });
             if subs.len() > MAX_SUBSCRIPTIONS {
                 let overflow = subs.len() - MAX_SUBSCRIPTIONS;
@@ -173,11 +240,19 @@ impl WebPushService {
         }
     }
 
-    /// Starts the background event watcher dispatching redacted iOS lock-screen push reminders
-    /// whenever an agent asks a question or requests approval.
-    pub fn watch(self: Arc<Self>, bus: Arc<EventBus>, shutdown: CancellationToken) {
+    /// Dispatch redacted reminders for the event categories selected by each device.
+    pub fn watch(
+        self: Arc<Self>,
+        bus: Arc<EventBus>,
+        accounts: Arc<crate::accounts::Accounts>,
+        nodes: Arc<crate::remote_nodes::RemoteNodes>,
+        shutdown: CancellationToken,
+    ) {
         let mut rx = bus.subscribe();
         tokio::spawn(async move {
+            let mut starts = std::collections::HashMap::new();
+            let mut low = std::collections::HashSet::new();
+            let mut failures = std::collections::HashMap::new();
             loop {
                 let event = tokio::select! {
                     _ = shutdown.cancelled() => break,
@@ -187,37 +262,128 @@ impl WebPushService {
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 };
-                match event.kind {
-                    EventKind::HumanAsked { item } => {
-                        let body = match item.action {
-                            Some(crossagents_core::HumanAction::Approval) => {
-                                "有一项新的审批请求等待你确认"
-                            }
-                            Some(crossagents_core::HumanAction::Budget) => {
-                                "有任务触达预算阈值，等待你决定"
-                            }
-                            Some(crossagents_core::HumanAction::Work) => {
-                                "有新的 Work 提案等待你确认"
-                            }
-                            None => "有 Agent 发来一条待处理提问",
-                        };
-                        let payload = serde_json::json!({
-                            "title": "CrossAgents",
-                            "body": body,
-                            "tag": format!("human-{}", item.id),
-                            "question_id": item.id,
-                            "agent_id": item.from.to_string(),
-                        });
-                        let svc = Arc::clone(&self);
-                        tokio::spawn(async move {
-                            let _ = svc.broadcast(&payload.to_string(), None).await;
-                        });
-                    }
+                let (category, body, agent, question, tag) = match event.kind {
                     EventKind::DeviceRevoked { device } => {
                         self.remove_device(&device.id).await;
+                        continue;
                     }
-                    _ => {}
+                    EventKind::HumanAsked { item } => {
+                        let (category, body) = match item.action {
+                            Some(crossagents_core::HumanAction::Approval) => {
+                                ("approval", "有一项新的审批请求等待你确认")
+                            }
+                            Some(crossagents_core::HumanAction::Budget) => {
+                                ("approval", "有任务触达预算阈值，等待你决定")
+                            }
+                            Some(crossagents_core::HumanAction::Work) => {
+                                ("approval", "有新的 Work 提案等待你确认")
+                            }
+                            None => ("question", "有 Agent 发来一条待处理提问"),
+                        };
+                        (
+                            category,
+                            body,
+                            Some(item.from),
+                            Some(item.id.clone()),
+                            format!("human-{}", item.id),
+                        )
+                    }
+                    EventKind::AgentTurnStarted { id, message_id } => {
+                        starts.insert(id, (message_id, event.ts));
+                        continue;
+                    }
+                    EventKind::AgentTurnCompleted {
+                        id,
+                        message_id,
+                        stop_reason,
+                    } => {
+                        let long = starts.remove(&id).is_some_and(|(msg, ts)| {
+                            msg == message_id && (event.ts - ts).num_seconds() >= 60
+                        });
+                        match stop_reason {
+                            StopReason::EndTurn if long => (
+                                "completed",
+                                "一项长任务已完成",
+                                Some(id),
+                                None,
+                                format!("turn-{id}"),
+                            ),
+                            StopReason::Error | StopReason::Interrupted | StopReason::Refusal => (
+                                "errors",
+                                "会话执行失败或中断",
+                                Some(id),
+                                None,
+                                format!("error-{id}"),
+                            ),
+                            _ => continue,
+                        }
+                    }
+                    EventKind::AgentError { id, .. } => (
+                        "errors",
+                        "会话执行遇到错误",
+                        Some(id),
+                        None,
+                        format!("error-{id}"),
+                    ),
+                    EventKind::RunStatusChanged { id, to, .. }
+                        if matches!(to, RunStatus::Completed | RunStatus::Failed) =>
+                    {
+                        let planner = bus.store().get_run(id).await.ok().map(|r| r.planner);
+                        let body = if to == RunStatus::Completed {
+                            "工作组任务已完成"
+                        } else {
+                            "工作组任务失败"
+                        };
+                        ("runs", body, planner, None, format!("run-{id}"))
+                    }
+                    EventKind::AccountQuotaUpdated { id } => {
+                        if !self.subs.lock().await.iter().any(|s| s.preferences.quota) {
+                            continue;
+                        }
+                        let status = match accounts.cached_status(&id) {
+                            Some(status) => status,
+                            None => {
+                                let Some((node, account)) = id.split_once(':') else {
+                                    continue;
+                                };
+                                let Some(q) = nodes.find_account(node, account).await else {
+                                    continue;
+                                };
+                                q.status
+                            }
+                        };
+                        if !low_quota(&status) {
+                            low.remove(&id);
+                            continue;
+                        }
+                        if !low.insert(id) {
+                            continue;
+                        }
+                        (
+                            "quota",
+                            "账号额度已用至 90% 或达到限制",
+                            None,
+                            None,
+                            "quota".into(),
+                        )
+                    }
+                    _ => continue,
+                };
+                if category == "errors" {
+                    failures
+                        .retain(|_, ts: &mut DateTime<Utc>| (event.ts - *ts).num_seconds() < 30);
+                    if failures.insert(tag.clone(), event.ts).is_some() {
+                        continue;
+                    }
                 }
+                let payload = serde_json::json!({
+                    "title":"CrossAgents", "body": body, "tag":tag, "category": category,
+                    "question_id":question, "agent_id":agent,
+                });
+                let svc = Arc::clone(&self);
+                tokio::spawn(async move {
+                    svc.broadcast(category, &payload, None).await;
+                });
             }
         });
     }
@@ -228,7 +394,7 @@ impl WebPushService {
             "body": "推送通道已就绪：之后有待办审批会第一时间在锁屏提醒你。",
             "tag": "crossagents-test",
         });
-        let (sent, failed) = self.broadcast(&payload.to_string(), endpoint).await;
+        let (sent, failed) = self.broadcast("test", &payload, endpoint).await;
         if sent == 0 && failed == 0 {
             return Err("当前没有已注册的推送订阅，请先开启通知开关".into());
         }
@@ -247,10 +413,16 @@ impl WebPushService {
             .map_err(|e| format!("构造 Web Push 密文失败：{e}"))
     }
 
-    async fn broadcast(&self, payload: &str, only_endpoint: Option<&str>) -> (usize, usize) {
+    async fn broadcast(
+        &self,
+        category: &str,
+        payload: &serde_json::Value,
+        only_endpoint: Option<&str>,
+    ) -> (usize, usize) {
         let targets: Vec<PushSubscriptionRecord> = {
             let subs = self.subs.lock().await;
             subs.iter()
+                .filter(|s| s.preferences.allows(category, Utc::now()))
                 .filter(|s| only_endpoint.is_none_or(|ep| s.endpoint == ep))
                 .cloned()
                 .collect()
@@ -264,7 +436,11 @@ impl WebPushService {
         let mut gone_endpoints = Vec::<String>::new();
 
         for sub in targets {
-            let req = match self.build_request(&sub, payload) {
+            let mut message = payload.clone();
+            if sub.preferences.private {
+                message["body"] = "有新的动态，请打开应用查看".into();
+            }
+            let req = match self.build_request(&sub, &message.to_string()) {
                 Ok(r) => r,
                 Err(err) => {
                     tracing::warn!(endpoint = %sub.endpoint, error = %err, "web_push: build failed");
@@ -332,8 +508,8 @@ fn generate_vapid_pair() -> (ES256KeyPair, String) {
 }
 
 fn derive_uncompressed_public_key(secret_bytes: &[u8]) -> Result<String, String> {
-    let sk = SecretKey::from_slice(secret_bytes)
-        .map_err(|e| format!("无效的 P-256 私钥字节：{e}"))?;
+    let sk =
+        SecretKey::from_slice(secret_bytes).map_err(|e| format!("无效的 P-256 私钥字节：{e}"))?;
     let point = sk.public_key().to_encoded_point(false);
     Ok(URL_SAFE_NO_PAD.encode(point.as_bytes()))
 }
@@ -379,8 +555,8 @@ fn parse_subscription_keys(
         .parse()
         .map_err(|e| format!("无效的 endpoint URL：{e}"))?;
     let p256dh_bytes = decode_b64_flex(p256dh).map_err(|e| format!("无效的 p256dh：{e}"))?;
-    let pub_key = PublicKey::from_sec1_bytes(&p256dh_bytes)
-        .map_err(|e| format!("无效的 P-256 公钥：{e}"))?;
+    let pub_key =
+        PublicKey::from_sec1_bytes(&p256dh_bytes).map_err(|e| format!("无效的 P-256 公钥：{e}"))?;
     let auth_bytes = decode_b64_flex(auth).map_err(|e| format!("无效的 auth：{e}"))?;
     let auth_arr: [u8; 16] = auth_bytes
         .try_into()
@@ -419,10 +595,20 @@ async fn subscribe(
     };
     let count = state
         .web_push
-        .subscribe(device_id, req.endpoint, req.p256dh, req.auth)
+        .subscribe(
+            device_id,
+            req.endpoint,
+            req.p256dh,
+            req.auth,
+            req.preferences,
+        )
         .await
         .map_err(AppError::bad_request)?;
-    Ok(Json(SubscribeResponse { ok: true, count }))
+    Ok(Json(SubscribeResponse {
+        ok: true,
+        count,
+        preferences_supported: true,
+    }))
 }
 
 async fn unsubscribe(
@@ -430,7 +616,11 @@ async fn unsubscribe(
     Json(req): Json<UnsubscribeRequest>,
 ) -> Json<SubscribeResponse> {
     let count = state.web_push.unsubscribe(&req.endpoint).await;
-    Json(SubscribeResponse { ok: true, count })
+    Json(SubscribeResponse {
+        ok: true,
+        count,
+        preferences_supported: true,
+    })
 }
 
 async fn send_test(
@@ -450,13 +640,34 @@ async fn send_test(
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_defaults_and_overnight_quiet_hours() {
+        let now = "2026-01-01T16:30:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut prefs: PushPreferences = serde_json::from_str("{}").unwrap();
+        assert!(prefs.allows("approval", now) && prefs.allows("question", now));
+        assert!(!prefs.allows("completed", now));
+        prefs.completed = true;
+        prefs.utc_offset = 480;
+        prefs.quiet_start = Some(22 * 60);
+        prefs.quiet_end = Some(7 * 60);
+        assert!(!prefs.allows("completed", now));
+        assert!(prefs.allows("test", now));
+        assert!(prefs.allows("completed", now + chrono::Duration::minutes(390)));
+        prefs.mute_questions = true;
+        assert!(!prefs.allows("question", now + chrono::Duration::hours(8)));
+    }
+
     #[tokio::test]
     async fn vapid_key_persists_and_builds_encrypted_request() {
         let dir = tempfile::tempdir().unwrap();
         let svc1 = WebPushService::new(dir.path());
         let pub1 = svc1.public_key().to_owned();
         let pub_bytes = URL_SAFE_NO_PAD.decode(&pub1).unwrap();
-        assert_eq!(pub_bytes.len(), 65, "uncompressed SEC1 P-256 key is 65 bytes");
+        assert_eq!(
+            pub_bytes.len(),
+            65,
+            "uncompressed SEC1 P-256 key is 65 bytes"
+        );
         assert_eq!(pub_bytes[0], 0x04);
 
         // Reloading from the same home reuses the persisted VAPID key.
@@ -475,6 +686,7 @@ mod tests {
                 endpoint.clone(),
                 client_pub.clone(),
                 client_auth.clone(),
+                PushPreferences::default(),
             )
             .await
             .unwrap();
@@ -486,6 +698,7 @@ mod tests {
             auth: client_auth,
             device_id: Some("dev-iphone".into()),
             created_at: Utc::now(),
+            preferences: PushPreferences::default(),
         };
         let req = svc2
             .build_request(&sub, "{\"title\":\"CrossAgents\",\"body\":\"test\"}")
@@ -498,10 +711,7 @@ mod tests {
             .unwrap();
         assert!(auth_header.starts_with("vapid "));
         assert!(auth_header.contains(&pub1));
-        assert_eq!(
-            req.headers().get("content-encoding").unwrap(),
-            "aes128gcm"
-        );
+        assert_eq!(req.headers().get("content-encoding").unwrap(), "aes128gcm");
         assert!(!req.body().is_empty());
 
         svc2.remove_device("dev-iphone").await;

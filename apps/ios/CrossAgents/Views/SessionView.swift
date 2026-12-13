@@ -75,6 +75,14 @@ struct SessionView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 48)
                         } else if let turns = transcript?.turns, !turns.isEmpty {
+                            if transcript?.hasMore == true {
+                                Button("加载更早的消息") {
+                                    Task {
+                                        do { _ = try await store.loadTranscript(agentId: agentId, earlier: true) }
+                                        catch { errorMessage = error.localizedDescription }
+                                    }
+                                }
+                            }
                             ForEach(turns) { turn in
                                 TurnBubbleView(
                                     agentId: agentId,
@@ -317,6 +325,8 @@ struct SessionView: View {
         do {
             _ = try await store.loadTranscript(agentId: agentId)
             errorMessage = nil
+        } catch is CancellationError {
+            // A reconnect or a newer refresh now owns this transcript.
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -785,13 +795,32 @@ private struct ModelPickerSheet: View {
         _selectedEffort = State(initialValue: agent.currentEffort ?? "")
     }
 
+    private var logins: [AccountQuota] {
+        (store.quota?.accounts ?? []).filter {
+            ($0.node ?? "local") == (agent.node ?? "local") && $0.account.provider == agent.plugin
+        }
+    }
+
+    private var boundAccount: AccountQuota? {
+        if let id = agent.config?["account"]?.stringValue {
+            return logins.first { $0.account.id == id }
+        }
+        return logins.first { $0.agents.contains(agent.name) } ?? (logins.count == 1 ? logins.first : nil)
+    }
+
     private var models: [String] {
         guard let plugin else { return [] }
-        return plugin.models.isEmpty ? plugin.allModels : plugin.models
+        guard !plugin.modelsPinned, let bound = boundAccount, !bound.models.isEmpty else { return plugin.models }
+        let ids = Set(bound.models.map(\.id))
+        return plugin.models.filter { ids.contains($0) }
     }
 
     private var efforts: [String] {
-        plugin?.availableEfforts(for: selectedModel.isEmpty ? nil : selectedModel) ?? []
+        guard let plugin else { return [] }
+        if !logins.isEmpty || agent.config?["account"]?.stringValue != nil {
+            return boundAccount?.models.first { $0.id == selectedModel }?.efforts ?? plugin.efforts
+        }
+        return plugin.availableEfforts(for: selectedModel.isEmpty ? nil : selectedModel)
     }
 
     var body: some View {

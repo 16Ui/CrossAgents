@@ -615,6 +615,10 @@ export class WebRtcTransport implements HubTransport {
         await this.sendWithBackpressure(JSON.stringify({ t: "req_s", id, m: method, p: path }));
         let lastReported = 0;
         for (let i = 0; i < bodyLen; i += OUTBOUND_CHUNK_CHARS) {
+          if (opts?.signal?.aborted) {
+            await this.sendWithBackpressure(JSON.stringify({ t:"req_cancel", id }));
+            throw new TransportError("transport","上传已取消，请检查发送状态");
+          }
           const end = Math.min(i + OUTBOUND_CHUNK_CHARS, bodyLen);
           await this.sendWithBackpressure(
             JSON.stringify({ t: "req_c", id, d: bodyStr.slice(i, end) }),

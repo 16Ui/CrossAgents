@@ -386,6 +386,7 @@ struct PluginInfo: Codable, Sendable, Equatable, Identifiable {
     let name: String
     let models: [String]
     let allModels: [String]
+    let modelsPinned: Bool
     let driver: String
     let capabilities: Capabilities?
     let efforts: [String]
@@ -397,6 +398,7 @@ struct PluginInfo: Codable, Sendable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case name, models, driver, capabilities, efforts, cli
         case allModels = "all_models"
+        case modelsPinned = "models_pinned"
         case effortsByModel = "efforts_by_model"
     }
 
@@ -405,6 +407,7 @@ struct PluginInfo: Codable, Sendable, Equatable, Identifiable {
         name = try c.decode(String.self, forKey: .name)
         models = try c.decodeIfPresent([String].self, forKey: .models) ?? []
         allModels = try c.decodeIfPresent([String].self, forKey: .allModels) ?? models
+        modelsPinned = try c.decodeIfPresent(Bool.self, forKey: .modelsPinned) ?? false
         driver = try c.decodeIfPresent(String.self, forKey: .driver) ?? ""
         capabilities = try c.decodeIfPresent(Capabilities.self, forKey: .capabilities)
         efforts = try c.decodeIfPresent([String].self, forKey: .efforts) ?? []
@@ -692,11 +695,15 @@ struct Transcript: Decodable, Sendable, Equatable {
     var usage: TranscriptUsage?
     var conversationCostUsd: Double?
     var error: String?
+    var hasMore: Bool?
+    var pendingReads: [String]?
     var lastSeq: UInt64
 
     enum CodingKeys: String, CodingKey {
         case agent, driver, capabilities, delivery, turns, usage, error
         case conversationCostUsd = "conversation_cost_usd"
+        case hasMore = "has_more"
+        case pendingReads = "pending_reads"
         case lastSeq = "last_seq"
     }
 }
@@ -840,6 +847,12 @@ struct AccountStatus: Codable, Sendable, Equatable {
 }
 
 struct AccountQuota: Codable, Sendable, Equatable, Identifiable {
+    struct Model: Codable, Sendable, Equatable {
+        let id: String
+        let efforts: [String]?
+    }
+    let node: String?
+    let models: [Model]
     let account: AccountInfo
     let status: AccountStatus
     let agents: [String]
@@ -849,13 +862,15 @@ struct AccountQuota: Codable, Sendable, Equatable, Identifiable {
     var id: String { account.id }
 
     enum CodingKeys: String, CodingKey {
-        case account, status, agents
+        case account, status, agents, node, models
         case atRisk = "at_risk"
         case egressBlock = "egress_block"
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        node = try c.decodeIfPresent(String.self, forKey: .node)
+        models = try c.decodeIfPresent([Model].self, forKey: .models) ?? []
         account = try c.decode(AccountInfo.self, forKey: .account)
         status = try c.decode(AccountStatus.self, forKey: .status)
         agents = try c.decodeIfPresent([String].self, forKey: .agents) ?? []
@@ -885,6 +900,7 @@ struct HubSSEEvent: Decodable, Sendable {
     let seq: UInt64
     let ts: String
     let type: String
+    let targetAgent: String?
     let payload: Payload
 
     enum Payload: Sendable {
@@ -894,6 +910,7 @@ struct HubSSEEvent: Decodable, Sendable {
         case agentStatusChanged(id: String, to: AgentStatus)
         case agentDeliveryChanged(id: String, delivery: DeliveryStatus)
         case agentInput(id: String, messageId: String, text: String, from: MessageSource?, attachments: [Attachment]?, notices: [String]?, queuedReason: String?)
+        case agentInputUpdated(id: String, messageId: String, text: String)
         case agentInputWithdrawn(id: String, messageId: String)
         case agentSteered(id: String, messageId: String, text: String, attachments: [Attachment]?)
         case agentSteerRead(id: String, messageId: String)
@@ -929,6 +946,13 @@ struct HubSSEEvent: Decodable, Sendable {
         ts = try c.decodeIfPresent(String.self, forKey: .ts) ?? ""
         type = try c.decode(String.self, forKey: .type)
 
+        struct Target: Decodable {
+            struct Identity: Decodable { let id: String }
+            let id: String?
+            let agent: Identity?
+        }
+        let target = try? c.decode(Target.self, forKey: .data)
+        targetAgent = type.hasPrefix("agent.") ? (target?.id ?? target?.agent?.id) : nil
         switch type {
         case "agent.created":
             struct D: Decodable { let agent: Agent }
@@ -958,6 +982,9 @@ struct HubSSEEvent: Decodable, Sendable {
             payload = (try? c.decode(D.self, forKey: .data)).map {
                 .agentInput(id: $0.id, messageId: $0.message_id, text: $0.text, from: $0.from, attachments: $0.attachments, notices: $0.notices, queuedReason: $0.queued_reason)
             } ?? .ignored
+        case "agent.input_updated":
+            struct D: Decodable { let id: String; let message_id: String; let text: String }
+            payload = (try? c.decode(D.self, forKey: .data)).map { .agentInputUpdated(id: $0.id, messageId: $0.message_id, text: $0.text) } ?? .ignored
         case "agent.input_withdrawn":
             struct D: Decodable { let id: String; let message_id: String }
             payload = (try? c.decode(D.self, forKey: .data)).map { .agentInputWithdrawn(id: $0.id, messageId: $0.message_id) } ?? .ignored

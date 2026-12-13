@@ -465,10 +465,17 @@ impl DriverSession for EchoSession {
         self.prompt_with(&Prompt::text(text)).await
     }
     async fn prompt_with(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
-        let _ = self.events.send(SessionEvent::from(SessionEventKind::Output {
-            stream: OutputStream::Text,
-            text: format!("mac-echo[{}]: {}", self.cwd, prompt.text),
-        }));
+        assert!(prompt.attachments.is_empty(), "snapshot must never reach driver as an inline file");
+        let path = std::path::Path::new(prompt.text.lines().find_map(|line|line.strip_prefix("snapshot_file: ")).unwrap());
+        assert_eq!(path.extension().unwrap(),"md");
+        assert!(std::fs::read_to_string(path).unwrap().contains("# Session Snapshot: MacCodex"));
+        assert!(!prompt.with_references().contains("# Session Snapshot: MacCodex"));
+        let _ = self
+            .events
+            .send(SessionEvent::from(SessionEventKind::Output {
+                stream: OutputStream::Text,
+                text: format!("mac-echo[{}]: {}", self.cwd, prompt.text),
+            }));
         Ok(TurnOutcome {
             stop_reason: StopReason::EndTurn,
             turn_id: Some("t1".into()),
@@ -556,6 +563,7 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
     // 2. Start a real NodeService reporting `mac-codex` and bridge it onto SSE + POST /v1/node/frames.
     let mut reg = RegisterInfo::local();
     reg.os = "macos".into();
+    reg.capabilities.push(crossagents_node::CAPABILITY_ATTACHMENTS.into());
     reg.hostname = "Mac-Studio.local".into();
     reg.plugins = vec![PluginSnapshot {
         name: "mac-codex".into(),
@@ -693,7 +701,10 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
             now: None,
             steer: None,
             attachments: None,
-            session_refs: None,
+            session_refs: Some(vec![crossagents_api_types::SessionRefInput {
+                agent: agent.id.to_string(),
+                mode: Some("pointer".into()),
+            }]),
             client_message_id: None,
         })
         .send()
