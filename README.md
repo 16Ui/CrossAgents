@@ -100,7 +100,8 @@ CrossAgents 是一个本地优先的多 Agent 编码编排器与 Tauri 桌面工
 |---|---|---|
 | **Windows (x64)** | `CrossAgents-Tauri-<版本>-x64-setup.exe` | **推荐**。Tauri 桌面端内置同版本 `hub`，启动 GUI 时自动拉起并管理后台 `hub`，支持签名校验与应用内一键更新 |
 | **macOS (Apple Silicon)** | `CrossAgents-<版本>-arm64.dmg` / `.zip` | 桌面客户端（Ad-hoc 签名），可连接本机源码编译的 `hub` 或远程主机的 `hub`（见 [Mac 安装说明](docs/INSTALL-MAC.md)） |
-| **macOS (Intel) / Linux** | 从源码构建 | 见下方「从源码构建」章节，亦可运行 `crossagents node run` 作为远端执行节点接入主桌面端 |
+| **Linux (x86_64 / aarch64)** | `.deb`、`.AppImage`、CLI 压缩包、独立 Hub | [桌面安装与 systemd 用户服务](docs/INSTALL-LINUX.md) |
+| **macOS (Intel)** | 从源码构建 | 见下方「从源码构建」章节，亦可运行 `crossagents node run` 作为远端执行节点接入主桌面端 |
 
 ## 快速开始
 
