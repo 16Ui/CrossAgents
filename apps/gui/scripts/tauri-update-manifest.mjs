@@ -17,7 +17,9 @@ for (const input of inputs) {
   if (separator < 1) throw new Error(`Missing platform for artifact: ${input}`);
   const platform = input.slice(0, separator);
   const artifact = input.slice(separator + 1);
-  const extension = platform === "windows-x86_64" ? ".exe" : platform === "darwin-aarch64" ? ".app.tar.gz" : undefined;
+  const extension = platform === "windows-x86_64" ? ".exe" : platform === "darwin-aarch64" ? ".app.tar.gz" :
+    /^linux-(x86_64|aarch64)-deb$/.test(platform) ? ".deb" :
+    /^linux-(x86_64|aarch64)(-appimage)?$/.test(platform) ? ".AppImage" : undefined;
   if (!extension || platforms[platform] || !artifact.endsWith(extension) || !statSync(artifact).isFile()) {
     throw new Error(`Unexpected or duplicate artifact: ${input}`);
   }

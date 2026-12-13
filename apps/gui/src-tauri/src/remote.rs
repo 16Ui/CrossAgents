@@ -409,7 +409,7 @@ fn safe_command(command: &str) -> bool {
 }
 
 fn credential(id: &str) -> Result<keyring::Entry, String> {
-    if !cfg!(any(windows, target_os = "macos")) {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         return Err("当前系统没有配置配对凭据存储".into());
     }
     keyring::Entry::new("dev.crossagents.tauri.remote", id).map_err(|err| err.to_string())

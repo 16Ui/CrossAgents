@@ -33,7 +33,7 @@ jobs:
           node-version: 24
       - run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev libasound2-dev libfuse2
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb xauth xdotool dbus-x11 libdbus-1-dev libxdo-dev libssl-dev libasound2-dev libfuse2
           rustup default stable
           npm --prefix apps/gui ci
       - uses: Swatinem/rust-cache@v2
@@ -67,11 +67,46 @@ jobs:
           deb-check/usr/bin/crossagents-hub --version
           cp "$bundles"/appimage/*.AppImage "$base.AppImage"
           cp "$bundles"/appimage/*.AppImage.sig "$base.AppImage.sig"
+          unset APPIMAGE_EXTRACT_AND_RUN
           "$base.AppImage" --appimage-extract >/dev/null
           test -x squashfs-root/usr/bin/crossagents-hub
+          squashfs-root/usr/bin/crossagents-hub --version
+          test -x squashfs-root/usr/bin/crossagents-link
           test -s "$base.AppImage.sig"
+          export WEBKIT_DISABLE_DMABUF_RENDERER=1
+          xvfb-run -a dbus-run-session -- bash -ec '
+            squashfs-root/AppRun &
+            pid=$!
+            trap "kill $pid || true" EXIT
+            timeout 60 xdotool search --sync --onlyvisible --name CrossAgents
+            kill -0 "$pid"
+          '
+
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
           path: out/
           compression-level: 0
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (inputs.publish && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    # Serialize read/merge/write of latest.json with mac.yml.
+    concurrency:
+      group: mac-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: out
+      - run: node scripts/linux-release.mjs
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

@@ -19,7 +19,7 @@ constant_time_eq = "0.6"
 dirs = "7"
 eventsource-stream = "0.2"
 futures-util = "0.3"
-keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 percent-encoding = "2"
 regex = "1"
 ring = "0.17"
