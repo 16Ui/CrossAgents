@@ -263,7 +263,7 @@ impl HubUpdater {
                 Ok(out)
             }
             Err(err) => {
-                let message = err.to_string();
+                let message = format!("{err:#}");
                 let out = {
                     let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     s.checked_at = Some(now);
@@ -340,7 +340,7 @@ impl HubUpdater {
                 {
                     let mut s = this.state.lock().unwrap_or_else(|p| p.into_inner());
                     s.phase = HubUpdatePhase::Error;
-                    s.error = Some(err.to_string());
+                    s.error = Some(format!("{err:#}"));
                 }
                 this.publish_changed().await;
             }
@@ -370,11 +370,9 @@ impl HubUpdater {
 
         let stage_res = async {
             let client = build_http_client_with_timeout(DOWNLOAD_TIMEOUT);
-            let mut resp = client
-                .get(download_url.clone())
-                .send()
+            let mut resp = request_update(&client, &download_url)
                 .await
-                .with_context(|| format!("下载 Hub 失败：{}", download_url))?;
+                .context("下载 Hub 失败")?;
             if !resp.status().is_success() {
                 bail!(
                     "下载 Hub 返回 HTTP {}（{}）",
@@ -401,7 +399,12 @@ impl HubUpdater {
             let mut last_emit = Instant::now();
             let mut last_pct: u8 = 0;
 
-            while let Some(chunk) = resp.chunk().await.context("读取 Hub 下载流失败")? {
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("读取 Hub 下载流失败")?
+            {
                 downloaded = downloaded.saturating_add(chunk.len() as u64);
                 ensure!(
                     downloaded <= MAX_BINARY_BYTES,
@@ -611,12 +614,40 @@ pub fn write_rollback_marker(home: &Path, attempted_version: &str, error: &str) 
     }
 }
 
+// Retry only before accepting a response body. Never expose signed redirect URLs in
+// the status returned to clients, or replay a partially written staging file.
+async fn request_update(client: &reqwest::Client, url: &Url) -> Result<reqwest::Response> {
+    for attempt in 1..=3 {
+        match client.get(url.clone()).send().await {
+            Ok(resp) if attempt < 3 && matches!(resp.status().as_u16(), 502..=504) => {}
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                if attempt == 3 || !(err.is_connect() || err.is_timeout() || err.is_request()) {
+                    let host = err
+                        .url()
+                        .and_then(Url::host_str)
+                        .or_else(|| url.host_str())
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let reason = if err.is_timeout() {
+                        "请求超时"
+                    } else if err.is_connect() {
+                        "连接失败"
+                    } else {
+                        "请求失败"
+                    };
+                    return Err(anyhow::Error::new(err.without_url()))
+                        .context(format!("{host} {reason}（已尝试 {attempt} 次）"));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
+    }
+    unreachable!()
+}
+
 async fn download_bounded(client: &reqwest::Client, url: &Url, max_bytes: usize) -> Result<Vec<u8>> {
-    let mut resp = client
-        .get(url.clone())
-        .send()
-        .await
-        .with_context(|| format!("请求失败：{url}"))?;
+    let mut resp = request_update(client, url).await?;
     if !resp.status().is_success() {
         bail!("HTTP {}（{url}）", resp.status().as_u16());
     }
@@ -627,7 +658,12 @@ async fn download_bounded(client: &reqwest::Client, url: &Url, max_bytes: usize)
         );
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.context("读取响应失败")? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("读取响应失败")?
+    {
         ensure!(
             buf.len().saturating_add(chunk.len()) <= max_bytes,
             "响应体超过大小上限"
@@ -799,6 +835,47 @@ mod tests {
     use crossagents_store_sqlite::SqliteStore;
     use ed25519_compact::{KeyPair, Seed};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn update_retries_transient_gateway_errors_and_redacts_urls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let router = Router::new().route(
+            "/",
+            get(move || {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        axum::http::StatusCode::BAD_GATEWAY
+                    } else {
+                        axum::http::StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/?token=private",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert!(
+            request_update(&client, &url)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+        let _ = server.await;
+        let err = request_update(&client, &url).await.unwrap_err();
+        let detail = format!("{err:#}");
+        assert!(detail.contains("127.0.0.1") && !detail.contains("private"));
+    }
 
     fn test_keypair() -> (String, [u8; 8], KeyPair) {
         let kp = KeyPair::from_seed(Seed::new([7u8; 32]));
