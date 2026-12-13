@@ -2,7 +2,7 @@
 name = "crossagents-hub"
 # The Hub's own version line: it ships and upgrades as `crossagents-hub`, apart from the
 # desktop shell and the CLI it used to share a version with.
-version = "0.4.5"
+version = "0.4.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
