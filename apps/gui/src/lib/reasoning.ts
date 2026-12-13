@@ -1,6 +1,6 @@
 import type { PluginInfo } from "@bindings/PluginInfo";
 import type { ReasoningMode } from "@bindings/ReasoningMode";
-import { effortLabel } from "./models.ts";
+import { effortLabel, effortLevels } from "./models.ts";
 
 /** Metadata describing how a plugin exposes reasoning levels (or bare mode, or absent on older hubs). */
 export type ReasoningSource = Pick<PluginInfo, "reasoning_mode"> | ReasoningMode | undefined | null;
@@ -107,4 +107,45 @@ export function cursorWith(models: readonly string[], model: string, change: Par
       };
       return score(a) - score(b);
     })[0];
+}
+
+export type ModelReasoning =
+  | { kind: "none"; tag?: undefined; activeEffort?: undefined }
+  | { kind: "variants"; variants: { model: string; label: string; active: boolean }[]; tag?: string; activeEffort?: undefined }
+  | { kind: "effort"; levels: { value: string; label: string }[]; activeEffort: string; tag?: string };
+
+/**
+ * Unified reasoning controls docked inside a model picker popup (Home and Session composers):
+ * variant-encoded models with >1 offered sibling expose those variants as footer pills;
+ * otherwise models with native effort levels expose the effort pills (including bare models
+ * on `"hybrid"` plugins).
+ */
+export function modelReasoningOf(
+  plugin: Pick<PluginInfo, "reasoning_mode" | "efforts" | "efforts_by_model"> | undefined | null,
+  models: readonly string[],
+  model: string | null | undefined,
+  effort = "",
+): ModelReasoning {
+  if (!plugin) return { kind: "none" };
+  if (model && usesVariantReasoning(plugin)) {
+    const ordered = cursorVariantsOrdered(models, model);
+    if (ordered.length > 1) {
+      const mode = cursorModeLabel(model);
+      return {
+        kind: "variants",
+        variants: ordered.map((v) => ({ model: v, label: cursorModeLabel(v), active: v === model })),
+        tag: mode !== "默认" ? mode : undefined,
+      };
+    }
+    if (isVariantsOnly(plugin)) return { kind: "none" };
+  }
+  const levels = effortLevels(plugin.efforts_by_model?.[model ?? ""] ?? plugin.efforts);
+  if (!levels.length) return { kind: "none" };
+  const activeEffort = effort && levels.some((l) => l.value === effort) ? effort : "";
+  return {
+    kind: "effort",
+    levels,
+    activeEffort,
+    tag: activeEffort ? effortLabel(activeEffort) : undefined,
+  };
 }

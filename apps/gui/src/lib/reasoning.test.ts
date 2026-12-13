@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cursorFamilies, cursorMode, cursorModeLabel, cursorVariants, cursorVariantsOrdered, cursorWith, isVariantsOnly, reasoningModeOf, reasoningModels, usesVariantReasoning } from "./reasoning.ts";
+import { cursorFamilies, cursorMode, cursorModeLabel, cursorVariants, cursorVariantsOrdered, cursorWith, isVariantsOnly, modelReasoningOf, reasoningModeOf, reasoningModels, usesVariantReasoning } from "./reasoning.ts";
 
 const models = ["auto", "claude-opus-5-thinking-high", "claude-opus-5-high", "claude-opus-5-medium", "claude-opus-5-thinking-max", "claude-opus-5-thinking-high-fast", "composer-2.5", "composer-2.5-fast"];
 
@@ -79,4 +79,50 @@ test("controls select only offered variants and effort never silently changes Th
   assert.equal(cursorWith(models, "claude-opus-5-thinking-high-fast", { effort: "max" }), undefined);
   assert.equal(cursorWith(models, "claude-opus-5-thinking-high", { fast: true }), "claude-opus-5-thinking-high-fast");
   assert.equal(cursorWith(models, "auto", { effort: "high" }), undefined);
+});
+
+test("modelReasoningOf unifies variant siblings and native effort into one popup footer model", () => {
+  const agyModels = ["gemini-4-neon-xhigh", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-3.8-flash"];
+  const agyPlugin = {
+    reasoning_mode: "hybrid" as const,
+    efforts: ["low", "medium", "high"],
+    efforts_by_model: { "gemini-4-neon-xhigh": [], "gemini-3.8-flash": ["low", "high"] },
+  };
+  const agyVariant = modelReasoningOf(agyPlugin, agyModels, "gemini-4-neon-xhigh", "low");
+  assert.equal(agyVariant.kind, "variants");
+  assert.equal(agyVariant.tag, "超高");
+  assert.equal(agyVariant.activeEffort, undefined);
+  assert.deepEqual(
+    agyVariant.variants.map((v) => [v.model, v.label, v.active]),
+    [
+      ["gemini-4-neon-low", "低", false],
+      ["gemini-4-neon-medium", "中", false],
+      ["gemini-4-neon-high", "高", false],
+      ["gemini-4-neon-xhigh", "超高", true],
+    ],
+  );
+
+  // Bare model on a hybrid plugin without sibling variants falls back to native effort.
+  const agyBare = modelReasoningOf(agyPlugin, agyModels, "gemini-3.8-flash", "high");
+  assert.equal(agyBare.kind, "effort");
+  assert.equal(agyBare.activeEffort, "high");
+  assert.equal(agyBare.tag, "高");
+  assert.deepEqual(agyBare.levels.map((l) => l.value), ["low", "high"]);
+
+  // Bare default variant omits redundant "默认" tag on the chip label while still showing pills.
+  const cursorPlugin = { reasoning_mode: "model_variants" as const, efforts: [], efforts_by_model: {} };
+  const cursorDefault = modelReasoningOf(cursorPlugin, models, "composer-2.5");
+  assert.equal(cursorDefault.kind, "variants");
+  assert.equal(cursorDefault.tag, undefined);
+  assert.deepEqual(cursorDefault.variants.map((v) => [v.label, v.active]), [["默认", true], ["Fast", false]]);
+
+  // Single-variant model on a variants-only plugin produces no footer.
+  assert.deepEqual(modelReasoningOf(cursorPlugin, models, "auto"), { kind: "none" });
+
+  // Native effort_flag plugin ignores stale effort values outside the model's offered list.
+  const codexPlugin = { reasoning_mode: "effort_flag" as const, efforts: ["low", "medium", "high"], efforts_by_model: {} };
+  const codexStale = modelReasoningOf(codexPlugin, ["gpt-5.4"], "gpt-5.4", "xhigh");
+  assert.equal(codexStale.kind, "effort");
+  assert.equal(codexStale.activeEffort, "");
+  assert.equal(codexStale.tag, undefined);
 });

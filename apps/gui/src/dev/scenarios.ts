@@ -989,7 +989,7 @@ export const SCENARIOS: Scenario[] = [
     const bar = () => document.querySelector<HTMLElement>(".home-composer .bar");
     let chatHeight = 0;
     const verifyChat = () => {
-      const chip = document.querySelector<HTMLElement>(".home-composer .bar-chips .chip-pick");
+      const chip = document.querySelector<HTMLElement>(".home-composer .bar-chips .chip-model .chip-pick");
       if (!chip) throw new Error("the model chip is missing");
       const text = chip.textContent?.trim() ?? "";
       // A narrow window cuts the name to an ellipsis; what must never be there is the vendor

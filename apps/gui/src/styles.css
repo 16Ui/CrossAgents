@@ -856,7 +856,7 @@ a.who-chip:hover { text-decoration: none; background: var(--selected); }
 
 /* Home: a greeting and one composer, centred a little above the middle. Where and who leads are
    chips in the composer; the rest hides behind the options button. */
-.home { max-width: 720px; min-height: 100%; display: flex; flex-direction: column; justify-content: center; padding-top: 0; padding-bottom: 14vh; }
+.home { max-width: 828px; min-height: 100%; display: flex; flex-direction: column; justify-content: center; padding-top: 0; padding-bottom: 14vh; }
 .hero { display: flex; flex-direction: column; align-items: center; gap: 14px; margin-bottom: 26px; }
 .hero .brand-mark { color: var(--accent); }
 .hero h1 { margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -0.02em; color: var(--text); }
@@ -867,14 +867,15 @@ a.who-chip:hover { text-decoration: none; background: var(--selected); }
 .home-composer:focus-within { border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
 .home-composer textarea { font-size: 15px; min-height: 48px; }
 /* A chip that opens a menu (src/menu.tsx). */
-.chip-menu { position: relative; }
+.chip-menu { position: relative; min-width: 0; max-width: 100%; }
 .chip-pick {
-  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px 0 8px; max-width: 260px;
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px 0 8px; min-width: 0; max-width: 260px; overflow: hidden;
   border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--text-2); font-size: 12.5px;
 }
 .chip-pick:hover:not(:disabled), .chip-pick.open { background: var(--hover); color: var(--text); }
-.chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chip-pick > svg:last-child { color: var(--muted); flex-shrink: 0; }
+.chip-pick > :not(.chip-label) { flex-shrink: 0; }
+.chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-pick > svg:last-child { color: var(--muted); }
 .menu {
   position: absolute; z-index: 30; top: calc(100% + 6px); min-width: 240px; max-width: 340px; max-height: 360px; overflow: auto;
   background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); box-shadow: var(--shadow-float);
@@ -907,13 +908,13 @@ a.who-chip:hover { text-decoration: none; background: var(--selected); }
 .menu-star.on { color: #e5a93b; }
 .menu-footer {
   flex-shrink: 0; margin-top: 4px; padding: 8px 8px 4px; border-top: 1px solid var(--border);
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
 }
-.menu-footer-label { font-size: 11px; color: var(--muted); white-space: nowrap; }
-.effort-pills { display: flex; flex-wrap: wrap; gap: 3px; }
+.menu-footer-label { font-size: 11px; color: var(--muted); white-space: nowrap; line-height: 22px; flex-shrink: 0; }
+.effort-pills { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; min-width: 0; }
 .effort-pill {
   border: 1px solid var(--border); background: transparent; color: var(--muted);
-  border-radius: 5px; padding: 2px 7px; font-size: 11px; cursor: pointer;
+  border-radius: 5px; padding: 2px 7px; font-size: 11px; cursor: pointer; white-space: nowrap;
 }
 .effort-pill:hover { color: var(--text); background: var(--hover); }
 .effort-pill.on { border-color: var(--accent); color: var(--accent-text); background: color-mix(in srgb, var(--accent) 14%, transparent); }
@@ -949,18 +950,22 @@ a.who-chip:hover { text-decoration: none; background: var(--selected); }
 .options-btn { width: 30px; height: 30px; border-radius: 999px; }
 .home-composer .send { border-radius: 999px; }
 /* The composer's bottom line looks the same in Chat and Work, whatever is picked: the chips a
-   start is set up with share the left, the actions keep to the bottom right. As one wrapping
-   row with a spacer, the send button dropped into the middle of a second row as soon as the
-   chips needed one, so Chat and Work looked different. */
-.home-composer .bar { display: flex; align-items: flex-end; gap: 8px; flex-wrap: nowrap; }
-.home-composer .bar-chips { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+   start is set up with share the left and wrap cleanly before they ever squash or clip, while
+   the actions keep to the bottom right. */
+.home-composer .bar { display: flex; align-items: flex-end; gap: 10px; flex-wrap: nowrap; }
+.home-composer .bar-chips {
+  display: flex; align-items: center; align-content: center; gap: 6px;
+  flex-wrap: wrap; flex: 1 1 auto; min-width: 0; min-height: 32px; overflow: visible;
+}
 .home-composer .bar-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; margin-left: auto; }
-/* One row, always: a model's name can be long (a gateway writes "Tokenhub Deepseek V4.1
-   Flash"), and it is the only chip that gives way — everything else keeps its words. The
-   whole name stays in the chip's tooltip. */
-.home-composer .bar-chips > .chip-menu { flex: 0 0 auto; min-width: 0; max-width: min(190px, 45%); }
-.home-composer .bar-chips > .chip-model { flex: 0 1 auto; }
-.home-composer .bar-chips > .chip-menu > .chip-pick { height: 26px; padding: 0 8px 0 7px; font-size: 12px; min-width: 0; max-width: 100%; }
+.home-composer .bar-chips > .chip-menu { flex: 0 1 auto; min-width: 0; max-width: min(180px, 100%); }
+.home-composer .bar-chips > .chip-model { max-width: min(240px, 100%); }
+.home-composer .bar-chips > .chip-menu > .chip-pick { height: 28px; padding: 0 9px 0 8px; font-size: 12px; min-width: 0; max-width: 100%; }
+@media (max-width: 560px) {
+  .home-composer .bar { flex-direction: column; align-items: stretch; gap: 8px; }
+  .home-composer .bar-chips > .chip-menu { max-width: 100%; }
+  .home-composer .bar-actions { justify-content: flex-end; margin-left: 0; }
+}
 /* The line under the box keeps its place when nothing is written on it (a chat has no branch
    note), so switching Chat / Work does not move the greeting above it. */
 .home-note { margin: 12px 0 0; min-height: 18px; text-align: center; font-size: 12.5px; color: var(--muted); }

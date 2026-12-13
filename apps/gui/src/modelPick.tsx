@@ -9,10 +9,9 @@ import { api, errorText } from "./api";
 import { VendorMark } from "./components";
 import { accountNodeId, useNodePlugins } from "./nodes";
 import { favoriteKey, toggleFavorite, useModelFavorites } from "./lib/modelFavorites";
-import { accountOf, effortLabel, effortLevels, effortOf, prettyModel } from "./lib/models";
+import { accountOf, effortOf, prettyModel } from "./lib/models";
 import { modelDisplay } from "./lib/modelDisplay";
-import { cursorMode, reasoningModels, usesVariantReasoning } from "./lib/reasoning";
-import { ReasoningPicks } from "./reasoningPicks";
+import { cursorMode, modelReasoningOf, reasoningModels, usesVariantReasoning } from "./lib/reasoning";
 import { useQuota } from "./views/Quota";
 import { ChipMenu, type MenuItem } from "./menu";
 
@@ -29,13 +28,12 @@ export function ModelEffortPicks({ agent }: { agent: Agent }) {
   const plugin = plugins.data?.find((p) => p.name === agent.plugin);
   const info = sessionCatalog(plugin, agent, account, nodeAccounts);
   const models = info?.models ?? [];
+  const offeredModels = (agent.model && !models.includes(agent.model) ? [agent.model] : []).concat(models);
   const variantPlugin = usesVariantReasoning(info);
-  // A model the CLI reports levels for takes exactly those, which may be none at all; one it
-  // does not name takes the plugin's list.
-  const levels = effortLevels(info?.efforts_by_model?.[agent.model ?? ""] ?? info?.efforts);
   const effort = effortOf(agent.config);
-  const activeEffort = effort && levels.some((l) => l.value === effort) ? effort : undefined;
-  const label = activeEffort ? effortLabel(activeEffort) : undefined;
+  const reasoning = modelReasoningOf(info, offeredModels, agent.model, effort ?? "");
+  const activeEffort = reasoning.kind === "effort" ? reasoning.activeEffort : undefined;
+  const label = reasoning.tag;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -59,7 +57,7 @@ export function ModelEffortPicks({ agent }: { agent: Agent }) {
     void apply(m, clearEffort);
   };
 
-  const list = reasoningModels(info, (agent.model && !models.includes(agent.model) ? [agent.model] : []).concat(models), agent.model);
+  const list = reasoningModels(info, offeredModels, agent.model);
   const toItem = (m: string, prefix = ""): MenuItem => {
     const fkey = favoriteKey(agent.plugin, m, account);
     return {
@@ -84,14 +82,31 @@ export function ModelEffortPicks({ agent }: { agent: Agent }) {
   ];
 
   const effortFooter =
-    levels.length > 0 ? (
+    reasoning.kind === "variants" ? (
+      <>
+        <span className="menu-footer-label">推理强度</span>
+        <div className="effort-pills">
+          {reasoning.variants.map((v) => (
+            <button
+              key={v.model}
+              type="button"
+              className={`effort-pill ${v.active ? "on" : ""}`}
+              title={v.model}
+              onClick={() => void apply(v.model, "")}
+            >
+              {v.label}
+            </button>
+          ))}
+        </div>
+      </>
+    ) : reasoning.kind === "effort" ? (
       <>
         <span className="menu-footer-label">推理强度</span>
         <div className="effort-pills">
           <button type="button" className={`effort-pill ${!activeEffort ? "on" : ""}`} onClick={() => void apply(agent.model, "")}>
             默认
           </button>
-          {levels.map((l) => (
+          {reasoning.levels.map((l) => (
             <button
               key={l.value}
               type="button"
@@ -123,7 +138,6 @@ export function ModelEffortPicks({ agent }: { agent: Agent }) {
         openSignal={openSignal}
         up
       />
-      {variantPlugin && <ReasoningPicks plugin={info} model={agent.model} variantsOnly onChange={(model, next) => void apply(model, next)} />}
       {error && (
         <span className="chip danger" title={error}>
           切换失败

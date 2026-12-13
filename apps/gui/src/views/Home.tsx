@@ -17,10 +17,10 @@ import { t } from "../lib/i18n";
 import { isImeEvent } from "../lib/ime";
 import { modelDisplay } from "../lib/modelDisplay";
 import { favoriteKey, toggleFavorite, useModelFavorites } from "../lib/modelFavorites";
-import { cursorMode, reasoningModels, usesVariantReasoning } from "../lib/reasoning";
+import { cursorMode, modelReasoningOf, reasoningModels, usesVariantReasoning } from "../lib/reasoning";
 import { ReasoningPicks } from "../reasoningPicks";
 import { reasoningWorkerRequest, type ReasoningChoice } from "../lib/workerModels";
-import { effortLabel, effortLevels, effortOf, prettyModel, shortModelLabel, vendorLabel, workerModelFor, accountOf } from "../lib/models";
+import { effortOf, prettyModel, shortModelLabel, vendorLabel, workerModelFor, accountOf } from "../lib/models";
 import { chatBody, defaultAccountFor, newChatRequest, resolveChoiceAccount, runSessionFields, sessionStateKey, usabilityOf } from "../lib/sessionChoice";
 import { bypassOnlyReasonOf, configWithPermission, permissionOf, type PermissionChoice } from "../lib/permission";
 import { PermissionPicks, applyPermission } from "../permissionPicks";
@@ -365,20 +365,29 @@ export function HomeView({
     (mode === "chat" && (chosenImport || sessionRefs.held.length > 0) ? true : !!request.trim()) &&
     (mode === "chat" ? !!chosenSession || !!chosenImport || !!chatModel : (!!lead || !!chosenImport) && !!where) &&
     (!sessionUse || sessionUse.selectable);
-  // Effort levels of the vendor and model picked: the chat's model, or the run's lead. A
-  // model the CLI reports levels for takes exactly those; one it does not name takes the
-  // plugin's list. A picked session keeps its own, so there is nothing to choose.
+  // Reasoning levels of the vendor and model picked: the chat's model, or the run's lead.
+  // Variant-encoded models (Cursor / Antigravity) list their offered sibling variants in the
+  // same model-menu footer as native effort flags, keeping the composer bar to one model chip.
   const pluginInfoOf = (name?: string) => (name ? plugins.data?.find((p) => p.name === name) : undefined);
+  const activeChoice: Choice | undefined = mode === "chat" ? chatModel : lead?.kind === "model" ? lead : leadAgent?.model ? { plugin: leadAgent.plugin, model: leadAgent.model, account: accountOf(leadAgent) } : undefined;
   const effortPlugin = pluginInfoOf(mode === "chat" ? chatModel?.plugin : leadPlugin);
   const effortModel = mode === "chat" ? chatModel?.model : leadModel;
-  const levels = chosenSession || chosenImport
-    ? []
-    : effortLevels(effortPlugin?.efforts_by_model?.[effortModel ?? ""] ?? effortPlugin?.efforts);
   const effortWanted = effortPick || (mode === "run" && leadAgent ? effortOf(leadAgent.config) ?? "" : "");
-  const effortOn = levels.some((l) => l.value === effortWanted) ? effortWanted : "";
+  const reasoningPool = effortPlugin
+    ? (() => {
+        const own = modelsFor(effortPlugin, activeChoice?.account);
+        return effortModel && own.includes(effortModel) ? own : effortPlugin.models;
+      })()
+    : [];
+  const modelReasoning = modelReasoningOf(
+    chosenSession || chosenImport ? undefined : effortPlugin,
+    reasoningPool,
+    effortModel,
+    effortWanted,
+  );
+  const effortOn = modelReasoning.kind === "effort" ? modelReasoning.activeEffort : "";
   const effort = effortOn || undefined;
-  const activeChoice: Choice | undefined = mode === "chat" ? chatModel : lead?.kind === "model" ? lead : leadAgent?.model ? { plugin: leadAgent.plugin, model: leadAgent.model, account: accountOf(leadAgent) } : undefined;
-  const activePlugin = pluginInfoOf(activeChoice?.plugin);
+  const reasoningTag = modelReasoning.tag;
   const workerPlugin = pluginInfoOf(chosenWorker?.plugin ?? leadPlugin);
   const workerModel = chosenWorker?.model ?? workerModelFor(workerPlugin?.models ?? [], leadModel ?? "");
   const workerKey = JSON.stringify([chosenWorker?.id, workerPlugin?.name, workerModel]);
@@ -942,15 +951,40 @@ export function HomeView({
         ]
       : []),
   ];
+  const pickVariant = (model: string) => {
+    if (!activeChoice) return;
+    const next = { ...activeChoice, model };
+    if (mode === "chat") {
+      setChatPick(next);
+      save(CHAT_MODEL_KEY, next);
+    } else choose({ kind: "model", ...next });
+  };
   const effortFooter =
-    levels.length > 0 ? (
+    modelReasoning.kind === "variants" ? (
+      <>
+        <span className="menu-footer-label">{t("home.effort")}</span>
+        <div className="effort-pills">
+          {modelReasoning.variants.map((v) => (
+            <button
+              key={v.model}
+              type="button"
+              className={`effort-pill ${v.active ? "on" : ""}`}
+              title={v.model}
+              onClick={() => pickVariant(v.model)}
+            >
+              {v.label}
+            </button>
+          ))}
+        </div>
+      </>
+    ) : modelReasoning.kind === "effort" ? (
       <>
         <span className="menu-footer-label">{t("home.effort")}</span>
         <div className="effort-pills">
           <button type="button" className={`effort-pill ${!effortOn ? "on" : ""}`} onClick={() => setEffort("")}>
             {t("home.effortDefault")}
           </button>
-          {levels.map((l) => (
+          {modelReasoning.levels.map((l) => (
             <button
               key={l.value}
               type="button"
@@ -1153,8 +1187,8 @@ export function HomeView({
                 <ChipMenu
                   className="chip-model"
                   icon={<VendorMark plugin={chatModel.plugin} size={14} />}
-                  label={effortOn ? `${chipLabel(chatModel)} · ${effortLabel(effortOn)}` : chipLabel(chatModel)}
-                  title={`${t("home.model")} · ${choiceLabel(chatModel)}${effortOn ? ` · ${effortLabel(effortOn)}` : ""}（Ctrl+Shift+M）`}
+                  label={reasoningTag ? `${chipLabel(chatModel)} · ${reasoningTag}` : chipLabel(chatModel)}
+                  title={`${t("home.model")} · ${choiceLabel(chatModel)}${reasoningTag ? ` · ${reasoningTag}` : ""}（Ctrl+Shift+M）`}
                   items={chatItems}
                   searchable
                   footer={effortFooter}
@@ -1166,29 +1200,13 @@ export function HomeView({
                 <ChipMenu
                   className="chip-model"
                   icon={leadAgent ? <Avatar agent={leadAgent} size={16} /> : <VendorMark plugin={leadPlugin!} size={14} />}
-                  label={leadAgent ? displayName(leadAgent) : lead.kind === "model" ? (effortOn ? `${chipLabel(lead)} · ${effortLabel(effortOn)}` : chipLabel(lead)) : ""}
-                  title={leadAgent ? t("home.lead") : lead.kind === "model" ? `${t("home.lead")} · ${choiceLabel(lead)}（Ctrl+Shift+M）` : t("home.lead")}
+                  label={leadAgent ? displayName(leadAgent) : lead.kind === "model" ? (reasoningTag ? `${chipLabel(lead)} · ${reasoningTag}` : chipLabel(lead)) : ""}
+                  title={leadAgent ? t("home.lead") : lead.kind === "model" ? `${t("home.lead")} · ${choiceLabel(lead)}${reasoningTag ? ` · ${reasoningTag}` : ""}（Ctrl+Shift+M）` : t("home.lead")}
                   items={leadItems}
                   searchable
                   footer={effortFooter}
                   openSignal={modelOpenSignal}
                   up
-                />
-              )}
-              {/* After the model it applies to: the chat's, or the run lead's. */}
-              {!chosenSession && !chosenImport && activeChoice && usesVariantReasoning(activePlugin) && (
-                <ReasoningPicks
-                  plugin={activePlugin}
-                  model={activeChoice.model}
-                  variantsOnly
-                  onChange={(model) => {
-                    if (!model) return;
-                    const next = { ...activeChoice, model };
-                    if (mode === "chat") {
-                      setChatPick(next);
-                      save(CHAT_MODEL_KEY, next);
-                    } else choose({ kind: "model", ...next });
-                  }}
                 />
               )}
             </div>
