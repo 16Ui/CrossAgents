@@ -1,0 +1,77 @@
+name: Linux packages
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, arch: x86_64, deb: amd64 }
+          - { runner: ubuntu-22.04-arm, arch: aarch64, deb: arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+      NO_STRIP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev libasound2-dev libfuse2
+          rustup default stable
+          npm --prefix apps/gui ci
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/gui/src-tauri
+          cache-on-failure: true
+      - name: Build CLI, Hub and desktop
+        env:
+          CROSSAGENTS_TAURI_UPDATE_ENDPOINT: https://github.com/L1nkkkk/CrossAgents-releases/releases/latest/download/latest.json
+          CROSSAGENTS_TAURI_UPDATE_PUBKEY: dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVEMDE3NTNCN0RGODYzRjgKUldUNFkvaDlPM1VCN1FJOGlSaVczK2dHNzluVEdoYzFsZ2QwcTI3UUE5cjloL2dndW0wL1JnS08K
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: npm --prefix apps/gui run tauri:bundle
+      - name: Verify and assemble
+        run: |
+          set -eu
+          test "$(uname -m)" = "$ARCH"
+          v=$(node -p "require('./apps/gui/package.json').version")
+          h=$(target/release/crossagents-hub --version | awk '{print $NF}')
+          target/release/crossagents node run --help
+          target/release/crossagents-hub hub run --help
+          mkdir out
+          tar czf "out/crossagents-cli-$v-linux-$ARCH.tar.gz" -C target/release crossagents crossagents-hub crossagents-link -C "$GITHUB_WORKSPACE/packaging/linux" crossagents-hub.service crossagents-node.service
+          cp target/release/crossagents-hub "out/crossagents-hub-$h-linux-$ARCH"
+          base="out/CrossAgents-$v-linux-$ARCH"
+          bundles=apps/gui/src-tauri/target/release/bundle
+          cp "$bundles"/deb/*.deb "$base.deb"
+          test "$(dpkg-deb -f "$base.deb" Architecture)" = "${{ matrix.deb }}"
+          dpkg-deb -x "$base.deb" deb-check
+          deb-check/usr/bin/crossagents-hub --version
+          cp "$bundles"/appimage/*.AppImage "$base.AppImage"
+          cp "$bundles"/appimage/*.AppImage.sig "$base.AppImage.sig"
+          "$base.AppImage" --appimage-extract >/dev/null
+          test -x squashfs-root/usr/bin/crossagents-hub
+          test -s "$base.AppImage.sig"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: out/
+          compression-level: 0

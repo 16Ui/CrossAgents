@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 const gui = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repo = resolve(gui, "../..");
 const windows = process.platform === "win32";
-if (!windows && process.platform !== "darwin") throw new Error("Tauri desktop bundles are built on Windows or macOS");
+const linux = process.platform === "linux";
+if (!windows && !linux && process.platform !== "darwin") throw new Error("Unsupported desktop platform");
 
 const host = execFileSync("rustc", ["-vV"], { cwd: repo, encoding: "utf8" })
   .split(/\r?\n/).find((line) => line.startsWith("host: "))?.slice(6);
@@ -53,9 +54,9 @@ if (updateEndpoint || updatePubkey) {
     plugins: { updater: { endpoints: [endpoint.href], pubkey: updatePubkey.trim(), requireSignedVersion: true } },
   }));
 }
-if (!windows) {
+if (!windows && !linux) {
   npm(["exec", "--", "tauri", "icon", "build/icon.png", "--output", "src-tauri/binaries/icons"]);
   configs.push("--config", JSON.stringify({ bundle: { icon: ["binaries/icons/icon.icns", "../build/icon.png"] } }));
 }
 npm(["exec", "--", "tauri", "build", ...configs,
-  "--features", "bundled-hub", "--bundles", windows ? "nsis" : "app,dmg", "--", "--locked"]);
+  "--features", "bundled-hub", "--bundles", windows ? "nsis" : linux ? "deb,appimage" : "app,dmg", "--", "--locked"]);

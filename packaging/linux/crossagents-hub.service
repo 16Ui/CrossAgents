@@ -1,0 +1,13 @@
+[Unit]
+Description=CrossAgents hub
+After=network-online.target
+
+[Service]
+
+ExecStart=%h/.local/bin/crossagents-hub hub run
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target
