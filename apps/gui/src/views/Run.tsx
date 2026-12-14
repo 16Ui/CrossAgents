@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@bindings/Agent";
 import type { Task } from "@bindings/Task";
 import type { Run } from "@bindings/Run";
@@ -8,6 +8,7 @@ import type { PlannedTask } from "@bindings/PlannedTask";
 import type { RunPolicy } from "@bindings/RunPolicy";
 import type { UpdateRunPolicyRequest } from "@bindings/UpdateRunPolicyRequest";
 import { navigate } from "../App";
+import { failureTasks } from "../lib/todos";
 import { ApplyButton } from "../apply";
 import { ApiError, api, errorText } from "../api";
 import { DeleteRunDialog } from "../deleteRun";
@@ -129,10 +130,12 @@ export function RunView({
   runId,
   selectedTask,
   confirmDelete,
+  showFailure,
 }: {
   runId: string;
   selectedTask?: string;
   confirmDelete?: boolean;
+  showFailure?: boolean;
 }) {
   const detail = useRun(runId);
   const agents = useAgents();
@@ -227,6 +230,7 @@ export function RunView({
   return (
     <FileScopeProvider value={{ kind: "run", run: run.id }}>
       <SessionView key={run.planner} name={run.planner} header={header} top={top} bottom={bottom} side={side} />
+      {showFailure && run.id === runId && <FailureDialog detail={detail.data} />}
       {deleting && (
         <DeleteRunDialog
           detail={detail.data}
@@ -237,6 +241,38 @@ export function RunView({
         />
       )}
     </FileScopeProvider>
+  );
+}
+
+function FailureDialog({ detail }: { detail: RunDetail }) {
+  const { run } = detail;
+  const tasks = failureTasks(detail);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  const close = () => navigate("runs", run.id);
+  const title = run.status === "paused" ? "暂停原因" : run.status === "failed" ? "失败原因" : "工作状态已更新";
+  return (
+    <dialog ref={dialog} className="dialog run-failure" aria-labelledby="failure-title" onCancel={close}>
+      <div className="row">
+        <h2 id="failure-title">{title}</h2>
+        <span className="spacer" />
+        <button className="ghost small" onClick={close}>关闭</button>
+      </div>
+      <strong>{run.title}</strong>
+      <p style={{ whiteSpace: "pre-wrap" }}>{run.note?.trim() || "本轮没有记录原因。"}</p>
+      {tasks.length === 0 && <p className="muted">没有失败或停滞的任务。</p>}
+      {tasks.map(({ task, href, reason }) => (
+        <section key={task.id}>
+          <StatusChip status={task.status} tone={taskTone(task.status)} />{" "}
+          <a href={href}>#{task.key} {task.title} · 查看任务详情</a>
+          <div className="item-error">{reason || "任务没有记录具体原因。"}</div>
+        </section>
+      ))}
+    </dialog>
   );
 }
 
