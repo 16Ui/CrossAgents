@@ -36,6 +36,16 @@ export type TodoInput = { items: readonly HumanItem[]; runs: readonly TodoRun[];
 
 const path = (...parts: string[]) => "#/" + parts.map(encodeURIComponent).join("/");
 
+export function failureTasks({ run, tasks }: TodoRun) {
+  return tasks.filter((task) => task.status === "failed" || task.status === "stalled")
+    .map((task) => ({
+      task,
+      href: path("runs", run.id, "tasks", task.id),
+      reason: task.report?.failure?.trim() || task.runs?.at(-1)?.note?.trim() ||
+        task.report?.checks?.find((check) => !check.passed)?.command,
+    }));
+}
+
 /**
  * A pure snapshot of server-confirmed human work. Viewing, unread marks, archived
  * agents and sidebar filters are deliberately not inputs. Pass the complete run list.
@@ -77,8 +87,8 @@ export function todoItems({ items, runs, now }: TodoInput): TodoItem[] {
     // A failed task in a running run can still be recovered by its issuer. A
     // paused/failed run is the durable signal that the person must intervene.
     if (run.status === "failed" || run.status === "paused") {
-      add(`run:${run.id}`, { id: run.id, agent: run.planner, kind: "failure", summary: run.note ?? run.title,
-        action: "view", href: path("runs", run.id), since: run.pending_since ?? run.created_at });
+      add(`run:${run.id}`, { id: run.id, agent: run.planner, kind: "failure", summary: run.note?.trim() || run.title,
+        action: "view", href: path("runs", run.id, "failure"), since: run.pending_since ?? run.created_at });
     }
     if (run.status === "completed" || run.status === "cancelled" || run.status === "failed") continue;
     for (const task of tasks) {

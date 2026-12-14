@@ -1194,6 +1194,37 @@ export const SCENARIOS: Scenario[] = [
     return { state: scene.state, script: [], route: `#/s/${codex.name}` };
   } },
   { key: "run-cost", label: "run 的费用条", hint: "右侧栏「费用」：一根横条按 agent 与模型分段，同一 agent 的模型深浅分开；悬停一段看金额和 token，下面一行一段", build: () => runCostScene() },
+  { key: "failure-details", label: "需要你：失败详情", hint: "同页打开、关闭重开，进入任务后再从侧栏打开", build: () => {
+    const scene = oauthRun("running");
+    const { run, tasks } = scene.state.runs[0];
+    run.status = "failed";
+    run.note = "本轮失败\n迁移脚本未通过验收";
+    const failed = tasks.find((task) => task.status === "failed")!;
+    const click = (selector: string) => {
+      const element = document.querySelector<HTMLElement>(selector);
+      if (!element) throw new Error(`找不到 ${selector}`);
+      element.click();
+    };
+    const open = () => click('.todo-row[href$="/failure"]');
+    const check = () => {
+      const text = document.querySelector(".run-failure[open]")?.textContent;
+      if (!text?.includes(run.note!) || !text.includes(failed.report.failure!)) throw new Error("失败详情缺少完整原因");
+    };
+    return { ...scene, route: `#/runs/${run.id}`, script: [
+      { at: 600, act: open },
+      { at: 1000, act: () => { check(); click(".run-failure button"); } },
+      { at: 1400, act: () => {
+        if (document.querySelector(".run-failure")) throw new Error("关闭后仍显示详情");
+        open();
+      } },
+      { at: 1800, act: () => { check(); click(".run-failure a"); } },
+      { at: 2400, act: () => {
+        if (!document.querySelector(".task-detail")?.textContent?.includes(failed.title)) throw new Error("未打开对应任务");
+        open();
+      } },
+      { at: 3000, act: check },
+    ] };
+  } },
   { key: "paused", label: "run 已暂停", hint: "中间只有一行「已暂停」提示，展开看全文；计划、run 信息、策略都在右侧栏", build: () => pausedRun() },
   { key: "review", label: "审查任务", hint: "#c 已报告完成：整个任务的 diff 带行号，点行号写意见，可发给 worker 或打回重做", build: () => reviewRun() },
   { key: "landing", label: "落地前总 diff", hint: "所有任务都已合并、等落地：展开「查看全部改动」看 run 分支对 main 的总 diff", build: () => landingRun() },

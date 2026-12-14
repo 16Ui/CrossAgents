@@ -1810,6 +1810,9 @@ button.account-who { display: inline-flex; align-items: center; gap: 4px; }
 .dialog { width: min(440px, 92vw); max-height: 80vh; overflow: auto; background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius-xl); box-shadow: var(--shadow-float); padding: 18px 20px; display: flex; flex-direction: column; gap: 10px; }
 .dialog h2 { margin: 0; font-size: 15px; }
 .dialog p { margin: 0; }
+.run-failure { margin: auto; color: inherit; overflow-wrap: anywhere; }
+.run-failure::backdrop { background: rgba(0, 0, 0, 0.35); }
+.run-failure .item-error { margin-top: 6px; }
 .keys-table { border-collapse: collapse; font-size: 13px; }
 .keys-table td { padding: 5px 0; border-bottom: 1px solid var(--border); }
 .keys-table td:first-child { padding-right: 16px; white-space: nowrap; }
