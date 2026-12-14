@@ -199,3 +199,10 @@ export function effortOf(config: unknown): string | undefined {
   const e = config && typeof config === "object" ? (config as Record<string, unknown>).effort : undefined;
   return typeof e === "string" && e ? e : undefined;
 }
+
+export function peekModelLabel(plugin: string, model: string | null, config: unknown): string {
+  const name = model || vendorLabel(plugin);
+  const effort = effortOf(config)?.trim();
+  if (!effort || model?.toLowerCase().endsWith(`-${effort.toLowerCase()}`)) return name;
+  return `${name} · ${effort}`;
+}

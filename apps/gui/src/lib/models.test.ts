@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentNameFor, chatNameFor, chatTitle, effortLabel, effortLevels, effortOf, groupModels, modelFamily, onlyModels, prettyModel, providerLabel, regionLabel, shortModelLabel, switchModels, vendorLabel, vendorRegion, workerModelFor } from "./models.ts";
+import { agentNameFor, chatNameFor, chatTitle, effortLabel, effortLevels, effortOf, groupModels, modelFamily, onlyModels, peekModelLabel, prettyModel, providerLabel, regionLabel, shortModelLabel, switchModels, vendorLabel, vendorRegion, workerModelFor } from "./models.ts";
+
+test("session peek shows configured effort once and preserves the vendor fallback", () => {
+  const gpt = "gpt-6.3-astra";
+  const gemini = "gemini-4-neon-high";
+  assert.equal(peekModelLabel("codex", gpt, { effort: "xhigh" }), "gpt-6.3-astra · xhigh");
+  assert.equal(peekModelLabel("gemini", gemini, { effort: "high" }), gemini);
+  assert.equal(peekModelLabel("gemini", gemini, { effort: "xhigh" }), gemini + " · xhigh");
+  assert.equal(peekModelLabel("codex", gpt, {}), gpt);
+  assert.equal(peekModelLabel("codex", null, null), "Codex");
+});
 
 test("models fall into their family, whatever gateway prefix they carry", () => {
   const family = (m: string) => modelFamily(m).key;

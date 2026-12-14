@@ -2278,7 +2278,7 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 .peek-name { display: flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; }
 .peek-name strong { color: var(--text); font-size: 13.5px; font-weight: 600; }
 .peek-name span { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; }
-.peek-model { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.peek-model { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
 .peek-status { flex: none; align-self: flex-start; color: var(--muted); font-size: 11px; }
 .peek-summary { color: var(--text); display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .peek-line { display: flex; gap: 8px; }
