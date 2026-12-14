@@ -7,7 +7,7 @@ import type { Agent } from "@bindings/Agent";
 import type { Task } from "@bindings/Task";
 import type { TranscriptItem } from "@bindings/TranscriptItem";
 import { Avatar, ModelMark, ago } from "./components";
-import { vendorLabel } from "./lib/models";
+import { peekModelLabel } from "./lib/models";
 import { t } from "./lib/i18n";
 import type { SessionWork } from "./lib/projectView";
 import { checksPassed, progress, taskState } from "./lib/taskState";
@@ -67,7 +67,7 @@ export function SessionPeek({ anchor, facts }: { anchor: DOMRect; facts: PeekFac
           </div>
           <div className="peek-model">
             <ModelMark plugin={agent.plugin} model={agent.model} size={12} />
-            {agent.model || vendorLabel(agent.plugin)}
+            <span>{peekModelLabel(agent.plugin, agent.model, agent.config)}</span>
           </div>
         </div>
         <span className="peek-status">{status}</span>
