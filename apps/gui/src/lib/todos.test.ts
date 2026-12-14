@@ -4,7 +4,7 @@ import type { HumanItem } from "@bindings/HumanItem";
 import type { Run } from "@bindings/Run";
 import type { Task } from "@bindings/Task";
 import { DEFAULT_POLICY, presetPolicy } from "./policy.ts";
-import { todoCount, todoItems, visibleTodos, type TodoRun } from "./todos.ts";
+import { failureTasks, todoCount, todoItems, visibleTodos, type TodoRun } from "./todos.ts";
 
 const now = Date.parse("2026-11-01T12:00:00Z");
 const at = (hour: number) => `2026-11-01T${String(hour).padStart(2, "0")}:00:00Z`;
@@ -126,6 +126,21 @@ test("failures managed by a running issuer are quiet; paused or failed work need
     assert.equal(items.length, 1);
     assert.equal(items[0].kind, "failure");
     assert.equal(items[0].summary, "Needs recovery");
-    assert.equal(items[0].href, "#/runs/run");
+    assert.equal(items[0].href, "#/runs/run/failure");
   }
+});
+
+test("failure links preserve the run and each affected task, including missing reports", () => {
+  const r = run({ id: "a/b", status: "failed", note: "  " });
+  const failed = task({ id: "x/y", status: "failed", report: { failure: "first\nsecond" } as Task["report"] });
+  const stalled = task({ id: "z", status: "stalled" });
+  const detail = { run: r, tasks: [failed, task({ status: "merged" }), stalled] };
+  const [item] = derive([], [detail]);
+  assert.equal(item.summary, r.title);
+  assert.equal(item.href, "#/runs/a%2Fb/failure");
+  assert.deepEqual(failureTasks(detail), [
+    { task: failed, href: "#/runs/a%2Fb/tasks/x%2Fy", reason: "first\nsecond" },
+    { task: stalled, href: "#/runs/a%2Fb/tasks/z", reason: undefined },
+  ]);
+  assert.deepEqual(failureTasks({ run: r, tasks: [] }), []);
 });

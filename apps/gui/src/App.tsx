@@ -286,7 +286,7 @@ export function App() {
   let tools: Pick<Parameters<typeof ToolColumn>[0], "follow" | "task" | "run" | "onClose" | "onCloseTask"> | null = null;
   switch (section) {
     case "runs":
-      main = a ? <RunView runId={a} selectedTask={b === "tasks" ? c : undefined} confirmDelete={b === "delete"} /> : <HomeView />;
+      main = a ? <RunView runId={a} selectedTask={b === "tasks" ? c : undefined} confirmDelete={b === "delete"} showFailure={b === "failure"} /> : <HomeView />;
       if (a && routeTask)
         tools = {
           task: { run: a, task: routeTask },
